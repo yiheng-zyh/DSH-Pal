@@ -6,7 +6,8 @@
  * 拼串里，共 5 处。改一处漏四处 = 「装了凭据、配对角却指向另一个空目录」这种
  * 只能靠猜的故障。把所有平台分支收进一个纯函数，别处只允许 import。
  *
- * 规则：
+ * 规则（优先级从上到下）：
+ *   PAL_DATA_DIR  显式指定（容器挂卷用；也让同一台机器跑两份网关成为可能）
  *   Windows  %LOCALAPPDATA%\DSHPal\remote-access
  *   POSIX    $XDG_DATA_HOME/DSHPal/remote-access（缺省 ~/.local/share）
  *
@@ -23,6 +24,18 @@ import path from 'node:path';
 const APP_DIR = 'DSHPal';
 /** 本工具在应用目录下的子目录名。 */
 const TOOL_DIR = 'remote-access';
+
+/**
+ * 显式覆盖：容器部署时数据目录由卷决定（`DSHPAL_DATA_DIR=/data`），不能跟着镜像里
+ * 的家目录跑 —— 否则容器一重建，配对凭据和重启进度全丢。
+ */
+function overrideDir(env, platform) {
+  const raw = String(env.PAL_DATA_DIR || '').trim();
+  if (!raw) return null;
+  const text = platform === 'win32' ? path.win32.normalize(raw) : path.posix.normalize(raw);
+  // 保留根目录本身（'/data/' → '/data'，但别把 '/' 变成空串）
+  return text.length > 1 ? text.replace(/[\\/]+$/, '') || text : text;
+}
 
 /**
  * 家目录：优先用环境变量，保证纯函数可测；再退回 os.homedir()。
@@ -44,6 +57,8 @@ function homeDir(env, platform) {
  * @returns {string} 数据目录绝对路径
  */
 export function dataDir(env = process.env, platform = process.platform) {
+  const override = overrideDir(env, platform);
+  if (override) return override;
   if (platform === 'win32') {
     const base = env.LOCALAPPDATA;
     if (!base) throw Error('LOCALAPPDATA 未设置，无法确定 Pal 数据目录');

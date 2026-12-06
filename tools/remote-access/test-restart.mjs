@@ -4,7 +4,7 @@ import http from 'node:http';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import {createRestartService,splitCommandLine,isDshProcess} from './restart-service.mjs';
+import {createRestartService,splitCommandLine,isDshProcess,isChildProcess,pickLaunchTarget} from './restart-service.mjs';
 
 /**
  * 远程重启协调器的行为测试。
@@ -101,6 +101,36 @@ test('命令行拆分与进程识别只认 DSH 本体',()=>{
   // 同名但不是 DSH：不能被杀
   assert.equal(isDshProcess({name:'DeepSeekChat.exe',command:'"C:\\x\\DeepSeekChat.exe"'}),false);
   assert.equal(isDshProcess({name:'chrome.exe',command:'chrome --app=D:/ds/foo'}),false);
+});
+
+/**
+ * 这一组全部来自 2026-12-06 的真机取证。当时的两个缺陷都会导致「重启把用户环境搞坏」：
+ * 把枚举器自己算进清单、以及拿渲染进程的参数当启动模板。
+ */
+test('枚举器自己不会被当成 DSH',()=>{
+  const enumerator={
+    pid:9001,
+    name:'WindowsPowerShell',
+    command:'powershell.exe -NoProfile -Command $p=Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like "*dsh-desktop-host*" }',
+  };
+  assert.equal(isDshProcess(enumerator),false);
+  assert.equal(isDshProcess({pid:9002,name:'pwsh.exe',command:'pwsh -c "dsh-desktop-host"'}),false);
+});
+
+test('Electron 子进程被认作 DSH 但不能当启动模板',()=>{
+  const exe='C:\\h\\DeepSeek Harness.exe';
+  const renderer={pid:2,name:'DeepSeek Harness.exe',exe,command:`"${exe}" --type=renderer --app-path=C:\\h\\resources\\app.asar`};
+  const runner={pid:3,name:'DeepSeek Harness.exe',exe,command:`"${exe}" C:\\x\\dsh-subprocess-local\\lib\\runner.js -- powershell.exe -Command 1`};
+  const main={pid:1,name:'DeepSeek Harness.exe',exe,command:`"${exe}"`};
+  assert.equal(isDshProcess(renderer),true);
+  assert.equal(isChildProcess(renderer),true);
+  assert.equal(isChildProcess(runner),true);
+  assert.equal(isChildProcess(main),false);
+  // CIM 返回顺序任意：渲染进程排第一时，也必须挑到主进程
+  assert.equal(pickLaunchTarget([renderer,runner,main]).pid,1);
+  // 只有子进程在（主进程已经死了）：宁可返回 null 报错，也不拿渲染进程的参数乱启动
+  assert.equal(pickLaunchTarget([runner,renderer]),null);
+  assert.equal(pickLaunchTarget([]),null);
 });
 
 test('控制面：无授权拒绝、授权后有进度、限流生效',async()=>{

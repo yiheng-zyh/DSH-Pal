@@ -1,4 +1,4 @@
-# 在 Linux 上跑 DSH Pal 的核心服务
+﻿# 在 Linux 上跑 DSH Pal 的核心服务
 
 > 这份文档解决一件事：**把 `tools/remote-access` 那套网关（含隧道、性能面板、配对）在
 > 一台 Linux 机器上从零跑起来，并让它开机自启。**
@@ -151,6 +151,64 @@ systemctl --user status dsh-pal-remote-access.service --no-pager
 
 ---
 
+## 三·五、Docker 部署（NAS 上推荐这条，2026-12-06 新增并在真机验证）
+
+如果 DSH 本身跑在容器里（NAS 常见形态），**不要**用 systemd，用容器塞进去更省事：
+镜像里的网关通过 Docker Engine API 停/启 DSH 容器，而不是在容器里杀进程
+（容器里看不见别的容器的进程，杀了也没用）。
+
+### 文件
+
+| 文件 | 作用 |
+|---|---|
+| `tools/remote-access/Dockerfile` | 网关镜像（`node:22-alpine` + 生产依赖） |
+| `tools/remote-access/docker-compose.gateway.yml` | compose 模板，三条硬要求写在文件头注释里 |
+| `tools/remote-access/docker-restart.mjs` | 容器模式的重启实现（走 unix socket，**不需要 docker CLI**） |
+
+### 五个动作（保姆级）
+
+1. **确认 DSH 容器名**。在 NAS 上执行 `sudo -n docker ps --format '{{.Names}}'`，
+   记下那个跑 DSH 的（本项目里叫 `deepseek-harness`）。
+2. **把代码放到 NAS**（任一目录，示例 `/path/to/dsh-pal/tools/remote-access`），
+   至少需要 `tools/remote-access/` 整个目录。
+3. **准备数据目录**：`mkdir -p /path/to/pal-gateway-data`。
+   这里会放 `config.json`、配对凭据、`restart-progress.json` —— **必须挂卷**，
+   否则容器重建后配对关系全丢。
+4. **写 `config.json`**（字段与 systemd 方案完全一样，见第 3 步），
+   注意 `gatewayPort` 是网关自己监听的端口（默认 18772）。
+5. **起容器**：
+   ```bash
+   cd /path/to/dsh-pal/tools/remote-access
+   sudo -n docker compose -f docker-compose.gateway.yml up -d --build
+   sudo -n docker logs -f dsh-pal-gateway      # 看它有没有起来
+   ```
+
+成功标志：`docker ps` 里 `dsh-pal-gateway` 是 `Up (healthy)`；
+`docker exec dsh-pal-gateway wget -qS -O /dev/null http://127.0.0.1:18772/pal-control/status 2>&1 | head -1`
+返回任意 `HTTP/...` 行（401 也算 —— 那证明进程活着且鉴权在工作）。
+
+### 为什么有三条不能改（改了这个功能就废）
+
+| 要求 | 原因 |
+|---|---|
+| `network_mode: "container:deepseek-harness"` | 网关只监听 `127.0.0.1`（安全设计），不共享网络命名空间就永远连不上 DSH |
+| 挂 `/var/run/docker.sock`（读写） | 「远程重启」只能用 Engine API 停/启 DSH 容器。**代价**：能写这个 socket ≈ root，所以这个网关容器要当可信组件对待 |
+| `/data` 是真卷 | 配对凭据 / token / 重启进度都在里面 |
+
+### 容器模式下「重启」怎么走
+
+手机点「开始重启」→ 网关 `POST /containers/deepseek-harness/stop?t=10` → 等它停 →
+`POST .../start` → 等容器回到 `Running` → 再用端口指纹确认 DSH 真的应答 → 发 `done`。
+配置项：`PAL_RESTART_CONTAINER=<容器名>`；Docker socket 换位置用 `PAL_DOCKER_SOCKET`。
+
+> 真机验证记录（2026-12-06，本机 NAS，x86_64，Docker Engine Community）：
+> 用一个替身容器跑通了「认出 → 停 → 确认停了 → 启 → 确认 Running」全链，
+> **没有**动 `deepseek-harness` 本体。
+
+细节排错见 [远程重启.md](远程重启.md)。
+
+---
+
 ## 四、数据放在哪（和 Windows 一一对应）
 
 | 内容 | Linux | Windows |
@@ -175,8 +233,9 @@ systemctl --user status dsh-pal-remote-access.service --no-pager
    改用 `journalctl --user -u dsh-pal-remote-access -f` 看日志。
 5. **用户级 unit 拿不到 `network-online.target` 的排序**（系统目标不进用户实例）。
    开机网络晚就绪时，frpc 会自己重连，不影响最终可用。
-6. **「重启 DSH」按钮**走 `restart-service.mjs` 的 POSIX 分支（读 `/proc` 找进程、发信号），
-   逻辑已就位但**没有在真机 Linux 上实测过**，第一次用请盯着日志。
+6. **「重启 DSH」按钮**：容器里走 Docker 模式（已在真 Docker 上验证，见第三·五节）；
+   非容器的裸 Linux 走 `restart-service.mjs` 的 POSIX 分支（读 `/proc` 找进程、发信号），
+   后者**没有在真机裸 Linux 上实测过**，第一次用请盯着日志。
 7. **本轮验证范围**：所有代码只做了 `node --check` 与单元测试，`install-linux.mjs` 的
    `--install` 没有在任何 Linux 机器上执行过（也不应该在开发机上试）。第一次部署请先跑
    `--print` 看 unit 内容，确认 `ExecStart` 里的 node 与脚本路径正确再 `--install`。

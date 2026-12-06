@@ -111,7 +111,11 @@ fun RemoteRestartDialog(
         }
     }
 
-    LaunchedEffect(Unit) { if (!requested) restart() }
+    LaunchedEffect(Unit) {
+        // 打开窗口**不**自动重启：一次误触就是 40 秒断线 + 正在跑的任务中断。
+        // 用户点「开始重启」才算表态（真机上这个入口很容易被当成"查看状态"点开）。
+        if (!requested) starting = false
+    }
 
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Card(Modifier.fillMaxWidth(0.92f)) {
@@ -164,10 +168,19 @@ fun RemoteRestartDialog(
                         onClick = onDismiss,
                         modifier = Modifier.weight(1f),
                     ) { Text(if (phase == RestartPhase.DONE || failure.isNotBlank()) "关闭" else "先不重启", fontSize = 14.sp) }
-                    if (failure.isNotBlank() && phase != RestartPhase.DONE) {
-                        Button(onClick = { restart() }, enabled = !starting, modifier = Modifier.weight(1f)) {
-                            Text("再试一次", fontSize = 14.sp)
-                        }
+                    when {
+                        // 还没开始：主按钮是「开始重启」，用户明确表态才动手。
+                        phase == null && failure.isBlank() -> Button(
+                            onClick = { restart() },
+                            enabled = !starting,
+                            modifier = Modifier.weight(1f),
+                        ) { Text(if (starting) "正在发起…" else "开始重启", fontSize = 14.sp) }
+                        // 失败后可以重来（限流/未登录这两类在 canRetry 里已经排除掉提示）。
+                        failure.isNotBlank() && phase != RestartPhase.DONE -> Button(
+                            onClick = { restart() },
+                            enabled = !starting,
+                            modifier = Modifier.weight(1f),
+                        ) { Text("再试一次", fontSize = 14.sp) }
                     }
                 }
             }

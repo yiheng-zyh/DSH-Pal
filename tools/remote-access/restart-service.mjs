@@ -3,6 +3,7 @@ import path from 'node:path';
 import http from 'node:http';
 import {randomBytes} from 'node:crypto';
 import {spawn} from 'node:child_process';
+import {createDockerIo} from './docker-restart.mjs';
 
 /**
  * 远程重启 DSH 桌面端（协调器）。
@@ -50,12 +51,44 @@ export function splitCommandLine(value){
   return out;
 }
 
-/** 判断一个进程是否就是 DSH 桌面端本体（别把别的 DeepSeek 应用一起杀了）。 */
+/**
+ * 判断一个进程是否属于 DSH 桌面端。
+ *
+ * 真机取证（2026-12-06，本机实测）暴露出两个坑，所以判据收得很紧：
+ *  1. **枚举器会自己命中自己。** 用来找进程的那条 PowerShell，命令行里就写着
+ *     `*dsh-desktop-host*` 这串字面量 —— 早期版本直接 `command.includes('dsh-desktop-host')`
+ *     把它也算成了 DSH。所以先排除 powershell/pwsh/cmd 和枚举脚本本身。
+ *  2. **DSH 是一棵进程树。** 真机上同时存在 Electron 主进程、GPU 进程、utility 进程、
+ *     渲染进程，以及 `dsh-subprocess-local/lib/runner.js` 拉起的每一次工具调用子进程
+ *     （它们**也是** `DeepSeek Harness.exe`）。它们都该被关掉，但**不能**拿来当启动模板：
+ *     渲染进程的参数（`--type=renderer`）喂给主进程会启动出畸形实例。
+ * 所以这里只回答「是否属于这棵树」，**启动目标**由 [pickLaunchTarget] 单独挑。
+ */
 export function isDshProcess(entry){
   const name=String(entry?.name||'').toLowerCase();
   const command=String(entry?.command||'').toLowerCase();
-  if(command.includes('dsh-desktop-host')||command.includes('app.asar'))return true;
-  return name.includes('deepseek')&&name.includes('harness');
+  if(name==='powershell.exe'||name==='pwsh.exe'||name==='cmd.exe')return false;
+  if(command.includes('win32_process'))return false;
+  if(/deepseek[\s\S]*harness|harness[\s\S]*deepseek/.test(name))return true;
+  return /dsh-desktop-host[\\/]lib[\\/]index\.js/.test(command);
+}
+
+/** 是不是 Electron 的子进程（渲染/GPU/工具调用），不能当启动模板。 */
+export function isChildProcess(entry){
+  const argv=splitCommandLine(entry?.command||'');
+  return argv.some(arg=>arg.startsWith('--type=')||/subprocess-local[\\/]lib[\\/]runner\.js$/i.test(arg));
+}
+
+/**
+ * 从进程清单里挑出「重启时该怎么启动」。
+ *
+ * 只认根进程：非 Electron 子进程、且 exe 存在的那些。优先挑名字像 Harness 的，
+ * 再退回第一个根进程。一个根都挑不出来时返回 null（宁可报错，也不拿子进程的参数乱启动）。
+ */
+export function pickLaunchTarget(processes){
+  const roots=(processes||[]).filter(entry=>entry&&entry.exe&&!isChildProcess(entry));
+  if(!roots.length)return null;
+  return roots.find(entry=>/harness/i.test(String(entry.name||'')))??roots[0];
 }
 
 function powershellQuote(value){
@@ -80,8 +113,8 @@ function run(command,args,timeoutMs=15000){
 
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 
-function windowsIo({log}){
-  return {
+export function windowsIo({log}){
+   return {
     async list(){
       const script='$p=Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like "*dsh-desktop-host*" -or ($_.Name -like "*DeepSeek*" -and $_.Name -like "*Harness*") } | Select-Object ProcessId,Name,ExecutablePath,CommandLine; @($p) | ConvertTo-Json -Compress -Depth 4';
       const result=await run('powershell.exe',['-NoProfile','-NonInteractive','-Command',script],20000);
@@ -109,7 +142,7 @@ function windowsIo({log}){
   };
 }
 
-function posixIo({log}){
+export function posixIo({log}){
   return {
     async list(){
       const entries=await fs.readdir('/proc').catch(()=>[]);
@@ -165,9 +198,22 @@ function dryRunIo(){
  * @param {(options?:object)=>Promise<number|null>} options.findDshPort 就绪探测（复用 discovery.mjs）
  * @param {(message:string)=>void} [options.log]
  * @param {boolean} [options.dryRun]
+ * @param {'process'|'docker'} [options.mode] 默认按环境推断：设了 PAL_RESTART_CONTAINER 或
+ *        PAL_RESTART_MODE=docker 就是容器模式
+ * @param {string} [options.container] 容器模式下要重启的容器名（默认取 PAL_RESTART_CONTAINER）
+ * @param {{socketPath?:string,host?:string,port?:number}} [options.docker] Docker 连接方式
+ *        （默认 unix socket；测试用回环 TCP，因为 Windows 上不能把文件路径当 unix socket listen）
  */
-export function createRestartService({directory,getTargetPort,findDshPort,log=()=>{},dryRun=false,platform=process.platform}){
-  const io=dryRun?dryRunIo():platform==='win32'?windowsIo({log}):posixIo({log});
+export function createRestartService({directory,getTargetPort,findDshPort,log=()=>{},dryRun=false,platform=process.platform,mode,container,docker}){
+  const containerName=container||process.env.PAL_RESTART_CONTAINER||'';
+  const effectiveMode=mode||(containerName||process.env.PAL_RESTART_MODE==='docker'?'docker':'process');
+  if(effectiveMode==='docker'&&!containerName)throw Error('容器模式必须给容器名（PAL_RESTART_CONTAINER）');
+  const dockerConnection=docker||{socketPath:process.env.PAL_DOCKER_SOCKET||'/var/run/docker.sock'};
+  const io=dryRun
+    ?dryRunIo()
+    :effectiveMode==='docker'
+      ?createDockerIo({...dockerConnection,container:containerName,log})
+      :platform==='win32'?windowsIo({log}):posixIo({log});
   const progressFile=path.join(directory,'restart-progress.json');
   /** runId → {id, reason, phase, steps, listeners, startedAt, finishedAt, failure} */
   const runs=new Map();
@@ -256,21 +302,49 @@ export function createRestartService({directory,getTargetPort,findDshPort,log=()
   async function execute(run){
     let target=null;
     try{
-      emit(run,'stopping','正在关闭 DSH 桌面端…');
-      const processes=await io.list();
-      if(!processes.length){
-        emit(run,'stopped','没有发现运行中的 DSH 进程（可能已经退出）');
+      if(effectiveMode==='docker'){
+        // 容器模式：DSH 在**另一个容器**里，容器内看不见它的进程，只能通过 Docker API 停/启。
+        emit(run,'stopping',`正在停止容器 ${containerName}…`);
+        const running=await io.list();
+        if(!running.length){
+          emit(run,'stopped','容器当前没有运行（可能已经停了）');
+        }else{
+          await io.terminate();
+          emit(run,'stopped',`容器 ${containerName} 已停止`);
+        }
+        emit(run,'launching',`正在启动容器 ${containerName}…`);
+        await io.launch();
+        if(dryRun){
+          await sleep(800);
+        }else{
+          // 容器 Running 不等于 DSH 就绪（entrypoint 还要拉起 node），所以两步都要等。
+          const up=await io.waitRunning?.(READY_WAIT_MS);
+          if(up===false)throw Error(`容器 ${containerName} 在 ${Math.round(READY_WAIT_MS/1000)} 秒内没有回到 Running`);
+        }
       }else{
-        target=processes[0];
-        for(const entry of processes)await io.terminate(entry.pid);
-        const gone=await waitGone(processes.map(entry=>entry.pid),STOP_WAIT_MS);
-        emit(run,'stopped',gone?`已停止 ${processes.length} 个进程`:`进程未在 ${Math.round(STOP_WAIT_MS/1000)} 秒内退出，继续启动新实例`);
+        emit(run,'stopping','正在关闭 DSH 桌面端…');
+        const processes=await io.list();
+        if(!processes.length){
+          emit(run,'stopped','没有发现运行中的 DSH 进程（可能已经退出）');
+        }else{
+          // 启动模板必须在**杀之前**取好：真机上 DSH 是一棵树（主进程 + GPU/utility/渲染 +
+          // 每次工具调用的 runner 子进程），拿错了就会用一个渲染进程的参数去启动主程序。
+          target=pickLaunchTarget(processes);
+          // 只杀根：`taskkill /T` 自带子树，逐个杀子进程既慢又会和父进程的清理抢时序。
+          const roots=processes.filter(entry=>!isChildProcess(entry));
+          const victims=roots.length?roots:processes;
+          for(const entry of victims)await io.terminate(entry.pid);
+          const gone=await waitGone(victims.map(entry=>entry.pid),STOP_WAIT_MS);
+          emit(run,'stopped',gone?`已停止 ${victims.length} 个进程（含子进程）`:`进程未在 ${Math.round(STOP_WAIT_MS/1000)} 秒内退出，继续启动新实例`);
+        }
+        emit(run,'launching','正在启动 DSH 桌面端…');
+        const exe=target?.exe||'';
+        // 根进程通常只有 exe、没有参数（Electron 用上次的 profile 自恢复）。
+        // 真有参数就照抄 —— 但已经在 pickLaunchTarget 里排除了 --type= 与 runner.js。
+        const args=(target?.args?.length?target.args:splitCommandLine(target?.command||'').slice(1)).filter(Boolean);
+        if(!exe)throw Error('找不到 DSH 可执行文件，无法启动；请先在电脑上打开一次 DSH');
+        await io.launch(exe,args);
       }
-      emit(run,'launching','正在启动 DSH 桌面端…');
-      const exe=target?.exe||'';
-      const args=target?.args?.length?target.args:splitCommandLine(target?.command||'').slice(1);
-      if(!exe)throw Error('找不到 DSH 可执行文件，无法启动；请先在电脑上打开一次 DSH');
-      await io.launch(exe,args);
       if(dryRun){
         await sleep(800);
         emit(run,'listening','（演练）端口已监听');
@@ -392,7 +466,7 @@ export function createRestartService({directory,getTargetPort,findDshPort,log=()
   /** 网关把「可不可以重启／现在到哪一步」注入到 /api/pair/status，App 不用额外请求。 */
   function snapshot(){
     const run=activeId?getRun(activeId):null;
-    return {available:true,phase:run?.phase??'idle',runId:run?.id??null,dryRun};
+    return {available:true,phase:run?.phase??'idle',runId:run?.id??null,dryRun,mode:effectiveMode};
   }
 
   return {claims,handle,snapshot,progressFile};

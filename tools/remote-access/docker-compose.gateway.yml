@@ -1,0 +1,40 @@
+# DSH Pal 网关容器（NAS / 任意 Docker 主机）
+#
+# 前置：同机已经有一个跑着 DSH 的容器（示例里叫 deepseek-harness）。
+# 用法（在本文件所在目录）：
+#   docker compose -f docker-compose.gateway.yml up -d
+#
+# 三个不能改的地方，改了这个功能就废了：
+#   1) network_mode: container:<DSH 容器名>
+#      网关只监听 127.0.0.1（安全设计），因此必须和 DSH 共享网络命名空间才连得上；
+#      换成 host 或 bridge 都会连不上 DSH。
+#   2) /var/run/docker.sock 必须挂进去（读写）
+#      「远程重启」在容器里只能通过 Docker Engine API 停/启 DSH 容器。
+#      代价要清楚：能写这个 socket 就等于能控制整台机器的容器 —— 相当于 root。
+#      所以这个网关容器本身要当成"可信组件"对待，别在里面跑别的东西。
+#   3) /data 必须是真实卷
+#      配对凭据、sakura token、重启进度都落在这里；不挂卷 = 容器一重建全部丢。
+
+services:
+  dsh-pal-gateway:
+    build: .
+    image: dsh-pal-gateway:latest
+    container_name: dsh-pal-gateway
+    restart: unless-stopped
+    network_mode: "container:deepseek-harness"
+    volumes:
+      - ./data:/data
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      PAL_DATA_DIR: /data
+      # 要重启哪个容器：就是上面 network_mode 里那个名字
+      PAL_RESTART_CONTAINER: deepseek-harness
+      NODE_ENV: production
+    healthcheck:
+      # 网关自己有一个只读的 /pal-control/status：未登录时会回 401，
+      # 那也证明进程活着并且在正常鉴权 —— 所以 "任意 HTTP 响应" 就算健康。
+      test: ["CMD-SHELL", "wget -qS -O /dev/null http://127.0.0.1:18772/pal-control/status 2>&1 | grep -q HTTP/"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
