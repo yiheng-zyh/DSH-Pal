@@ -29,6 +29,20 @@ data class ComputerSample(val time:Long,val cpu:Double?,val memory:Double?,val m
         }
     }
 }
+/**
+ * 曲线窗口：**固定 5 分钟滚动**。
+ *
+ * 用户 2026-12-07 的原话：「这个时效性强的只显示五分钟滚动更新的曲线就行了，
+ * 不然时间太长没啥意义」。所以：
+ *   - 只保留最近 5 分钟采样（更早的丢掉，内存也不会随运行时长增长）；
+ *   - 横轴固定就是这 5 分钟（右端对齐最新采样），**不随启动时长伸缩** ——
+ *     以前横轴是「从第一条采样到最新一条」，页面刚打开时只有几十秒，看着像"从头累计"。
+ *   - 取样间隔可选 0.5/1/2 秒，5 分钟对应 600/300/150 条；上限按 0.5 秒档给足 601，
+ *     再乘一点余量，避免抖动期间被截断。
+ */
+const val SAMPLE_WINDOW_MS:Long = 5 * 60 * 1000L
+const val SAMPLE_WINDOW_MAX:Int = 620
+
 /** Memory-only history, scoped to the connected computer; no polling without a viewer. */
 object ComputerPerformance {
     data class State(val samples:List<ComputerSample> = emptyList(),val message:String="正在读取电脑性能…",val received:Long=0) {
@@ -87,7 +101,7 @@ object ComputerPerformance {
                 }
                 currentCoroutineContext().ensureActive()
                 val old=mutable.value.samples.takeIf {it.lastOrNull()?.instance==result.instance}.orEmpty()
-                val samples=if(old.lastOrNull()?.time==result.time)old else (old+result).filter{it.time>=result.time-360000}.takeLast(721)
+                val samples=if(old.lastOrNull()?.time==result.time)old else (old+result).filter{it.time>=result.time-SAMPLE_WINDOW_MS}.takeLast(SAMPLE_WINDOW_MAX)
                 mutable.value=State(samples,"",SystemClock.elapsedRealtime());healthy=true
             } catch(e:CancellationException){throw e}
               catch(e:Exception){mutable.value=mutable.value.copy(message=if(e is IllegalStateException)e.message?:"电脑数据暂不可用" else "连接中断，正在重试；下方为上次数据")}

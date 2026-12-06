@@ -71,7 +71,7 @@ fun ComputerMonitorScreen(settings:SettingsStore,onBack:()->Unit) {
             AppPageHeader("电脑性能",subtitle=settings.activeProfile?.routeTitle,onBack=onBack)
             LazyColumn(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(12.dp),contentPadding=PaddingValues(bottom=20.dp)) {
                 item {
-                    SettingsHint(if(state.message.isNotBlank())state.message+(if(current!=null)" · 仅显示上次数据" else "") else "总览 ${if(interval==500)"0.5" else (interval/1000).toString()} 秒 · 进程约 3 秒 · 最多约 6 分钟")
+                    SettingsHint(if(state.message.isNotBlank())state.message+(if(current!=null)" · 仅显示上次数据" else "") else "总览 ${if(interval==500)"0.5" else (interval/1000).toString()} 秒 · 进程约 3 秒 · 曲线固定最近 5 分钟")
                     if(hint!=null)SettingsHint(hint!!)
 
                 }
@@ -232,13 +232,15 @@ private fun MonitorPlot(samples:List<ComputerSample>,metric:ComputerMetric,gpu:S
         for(i in 0..4)drawLine(grid,Offset(0f,size.height*i/4),Offset(size.width,size.height*i/4),1.dp.toPx())
         for(i in 0..8)drawLine(grid,Offset(size.width*i/8,0f),Offset(size.width*i/8,size.height),.5.dp.toPx())
         val path=Path();var area=Path();var open=false;var lastX=0f
-        val start=samples.firstOrNull()?.time?:0
-        val last=samples.lastOrNull()?.time?:start
+        // 固定 5 分钟窗口，右端对齐最新采样：曲线从现在往左铺满，不随运行时长伸缩。
+        // 以前横轴是「第一条 → 最后一条」，刚打开时只有几十秒，看起来像从启动开始累计。
+        val last=samples.lastOrNull()?.time?:0L
+        val start=last-com.dsh.mobile.core.SAMPLE_WINDOW_MS
         val previous=samples.getOrNull(samples.lastIndex-1)?.time?:last
         val continuous=last-previous in 1..15000
         val progress=if(continuous)reveal.value else 1f
         val end=previous+(last-previous)*progress.toDouble()
-        val span=maxOf(5000.0,end-start)
+        val span=com.dsh.mobile.core.SAMPLE_WINDOW_MS.toDouble()
         fun finishArea() {
             if(open){area.lineTo(lastX,size.height);area.close();drawPath(area,ink.copy(alpha=.18f))}
             area=Path();open=false
@@ -263,7 +265,9 @@ private fun MonitorPlot(samples:List<ComputerSample>,metric:ComputerMetric,gpu:S
     if(samples.isNotEmpty())Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween) {
         val fast=samples.size>1 && samples.last().time-samples[samples.lastIndex-1].time<900
         val format=java.text.SimpleDateFormat(if(fast)"HH:mm:ss.SSS" else "HH:mm:ss",Locale.getDefault())
-        Text(format.format(java.util.Date(samples.first().time)),fontSize=11.sp,color=MiuixTheme.colorScheme.onBackgroundVariant)
+        // 左端标签固定是「最新采样 - 5 分钟」，这样一眼能看出窗口是固定 5 分钟、在滚动，
+        // 而不是"从打开页面开始累计"。
+        Text(format.format(java.util.Date(samples.last().time-com.dsh.mobile.core.SAMPLE_WINDOW_MS)),fontSize=11.sp,color=MiuixTheme.colorScheme.onBackgroundVariant)
         Text(format.format(java.util.Date(samples.last().time)),fontSize=11.sp,color=MiuixTheme.colorScheme.onBackgroundVariant)
     }
 }
