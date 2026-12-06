@@ -2,9 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import fs from 'node:fs/promises';
+import fsSync from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {createRestartService,splitCommandLine,isDshProcess,isChildProcess,pickLaunchTarget,restartViaPluginHelper,rootish} from './restart-service.mjs';
+import {createRestartService,splitCommandLine,isDshProcess,isChildProcess,pickLaunchTarget,findRestartHelper,resolveRestartPlan,resolveOwnerReliable} from './restart-service.mjs';
 
 /**
  * 远程重启协调器的行为测试。
@@ -114,21 +115,69 @@ test('命令行拆分与进程识别只认 DSH 本体',()=>{
  * 这一组全部来自 2026-12-06 的真机取证。当时的两个缺陷都会导致「重启把用户环境搞坏」：
  * 把枚举器自己算进清单、以及拿渲染进程的参数当启动模板。
  */
-test('找不到「壳子+Host」结构时不硬来，交给调用方退回普通重启',async()=>{
-  const phases=[];
-  const handled=await restartViaPluginHelper({
-    helper:'C:\\fake\\restart-desktop.ps1',
-    run:{id:'a'.repeat(32)},
-    port:1,
-    directory:os.tmpdir(),
-    // 只有壳子、没有 Host：助手会先校验再动手，所以这里必须原样退回、不产生任何阶段
-    listProcesses:async()=>[{pid:1,name:'DeepSeek Harness.exe',exe:'C:\\h\\DeepSeek Harness.exe',command:'"C:\\h\\DeepSeek Harness.exe"'}],
-    emit:async(_run,phase)=>phases.push(phase),
-    log:()=>{},
-    sleep:async()=>{},
+
+test('重启助手随仓库一起发，不依赖任何第三方插件', () => {
+  // 这是用户的硬要求：别人装了 Pal 却没有装任何重启插件，也必须能重启。
+  const helper = findRestartHelper();
+  assert.ok(helper, '仓库里必须有 restart-desktop.ps1');
+  assert.ok(!/node_modules|dsh-restart-button/i.test(helper), `助手不能来自 node_modules 或第三方插件：${helper}`);
+  const text = fsSync.readFileSync(helper, 'utf8');
+  // PS 5.1 按 ANSI 读无 BOM 脚本：混入非 ASCII 会静默编译失败（本机踩过）
+  assert.equal(/[^\x00-\x7F]/.test(text), false, 'restart-desktop.ps1 必须是纯 ASCII');
+  assert.ok(text.includes('NtSuspendProcess'), '必须先冻结外壳，否则会弹崩溃框');
+  assert.ok(text.includes('PAL_RESTART_SPEC'), '契约必须是环境变量 + 状态文件，不引外部依赖');
+});
+
+test('结构对不上时不硬来（plan 退回 process；Windows 调用方随后安全放弃）', () => {
+  // 只有 helper、没有 host/main：plan 必须退回 process，而不是拿半截信息去杀。
+  // Windows 上调用方拿到 process 后**不会**再硬杀（2026-12-06 23:37 弹框事故），
+  // 而是直接放弃并报错——这条约定在 restart-service 的 execute 里。
+  const plan = resolveRestartPlan({
+    processes: [{pid: 1, name: 'DeepSeek Harness.exe', exe: 'C:\\h\\DeepSeek Harness.exe', command: '"C:\\h\\DeepSeek Harness.exe"'}],
+    helperPath: 'C:\\x\\restart-desktop.ps1',
+    owner: null,
   });
-  assert.equal(handled,false);
-  assert.deepEqual(phases,[]);
+  assert.equal(plan.mode, 'process');
+  assert.equal(plan.reason, 'no-host');
+});
+
+test('端口反查失败会重试，端口过期时用指纹端口再反查', async () => {
+  const okJson = '{"hostPid":372,"mainPid":62564,"exe":"C:\\\\h\\\\DeepSeek Harness.exe","mainExe":"C:\\\\h\\\\DeepSeek Harness.exe"}';
+  // 前两次空（模拟瞬时失败），第三次（指纹端口 5678）成功
+  const outputs = ['{}', '{}', okJson];
+  let calls = 0;
+  const runCommand = async () => ({ ok: true, stdout: outputs[Math.min(calls++, outputs.length - 1)] });
+  const owner = await resolveOwnerReliable({
+    port: 1234,
+    runCommand,
+    findDshPort: async () => 5678,
+  });
+  assert.ok(owner, '重试后应拿到 owner');
+  assert.equal(owner.hostPid, 372);
+  assert.equal(owner.mainPid, 62564);
+  assert.equal(calls, 3);
+});
+
+test('端口反查彻底失败时返回 null（由调用方安全放弃，绝不硬杀）', async () => {
+  const owner = await resolveOwnerReliable({
+    port: 1234,
+    runCommand: async () => ({ ok: true, stdout: '{}' }),
+    findDshPort: async () => null,
+  });
+  assert.equal(owner, null);
+});
+
+test('端口反查优先于进程枚举（网关里枚举读不出命令行）', () => {
+  // 真机证据：网关进程内 Get-CimInstance 只回 8 条且没有 CommandLine → 枚举必然失败。
+  const plan = resolveRestartPlan({
+    processes: [],
+    helperPath: 'C:\\x\\restart-desktop.ps1',
+    owner: {hostPid: 372, mainPid: 62564, exe: 'C:\\h\\DeepSeek Harness.exe'},
+  });
+  assert.equal(plan.mode, 'helper');
+  assert.equal(plan.source, 'port');
+  assert.equal(plan.host.pid, 372);
+  assert.equal(plan.main.pid, 62564);
 });
 
 test('枚举器自己不会被当成 DSH',()=>{
