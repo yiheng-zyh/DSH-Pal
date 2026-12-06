@@ -120,6 +120,23 @@ function Stop-ProcHard([int]$Id) {
   return ($null -eq (Get-Process -Id $Id -ErrorAction SilentlyContinue))
 }
 
+# Relaunch an elevated DSH through the pre-registered highest-privilege task.
+# UAC cannot elevate silently at call time, but a task registered with
+# RunLevel=Highest runs with the user's full token when triggered via
+# `schtasks /Run` -- no prompt, from a normal-privilege caller.
+function Start-ViaElevatedTask([string]$ExePath) {
+  $taskName = 'DSH-Pal-Launch-Elevated'
+  $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+  if ($null -eq $task) { return $false }
+  $action = @($task.Actions)[0]
+  if ($null -eq $action -or -not (Test-SamePath $action.Execute $ExePath)) {
+    Write-Log ('elevated task points to "{0}", not "{1}"; skipping' -f $action.Execute, $ExePath)
+    return $false
+  }
+  schtasks.exe /Run /TN $taskName | Out-Null
+  return ($LASTEXITCODE -eq 0)
+}
+
 function Test-SamePath([string]$A, [string]$B) {
   if ([string]::IsNullOrWhiteSpace($A) -or [string]::IsNullOrWhiteSpace($B)) { return $false }
   return [string]::Equals([System.IO.Path]::GetFullPath($A), [System.IO.Path]::GetFullPath($B), [System.StringComparison]::OrdinalIgnoreCase)
@@ -191,6 +208,7 @@ Set-Status 'verified'
 
 # ---------------------------------------------------------------- 2. suspend -> close -> free port -> relaunch
 try {
+  $wasElevated = $false
   Start-Sleep -Milliseconds $StartDelayMs
 
   # 2.1 Freeze the shell so it never observes the Host leaving: no crash dialog, no report.
@@ -210,6 +228,7 @@ try {
     # Elevated targets deny PROCESS_SUSPEND_RESUME to normal-privilege callers but
     # still allow PROCESS_TERMINATE. Kill the shell FIRST -- the crash dialog needs
     # a living shell to observe the host leaving, so it can never appear that way.
+    $wasElevated = $true
     Write-Log 'freeze unavailable; killing the shell first so it cannot observe the host exiting'
     [void](Stop-ProcHard $MainPid)
     if (-not (Wait-ProcessGone $MainPid 8000)) {
@@ -251,17 +270,29 @@ try {
 
   # 2.5 Relaunch with the original arguments (one retry; exit code 0 means an
   #     intentional hand-off, so it is not retried).
-  $startArgs = @{ FilePath = $Exe; WorkingDirectory = [System.IO.Path]::GetDirectoryName($Exe); PassThru = $true }
-  if (-not [string]::IsNullOrWhiteSpace($RelaunchArgs)) { $startArgs.ArgumentList = $RelaunchArgs }
-  $started = $null
-  for ($attempt = 1; $attempt -le 2; $attempt++) {
-    $started = Start-Process @startArgs
-    Write-Log ('started "{0}" as pid {1} (attempt {2})' -f $Exe, $started.Id, $attempt)
-    Start-Sleep -Seconds 3
-    if (-not $started.HasExited) { break }
-    Write-Log ('pid {0} exited early with code {1}' -f $started.Id, $started.ExitCode)
-    if ($started.ExitCode -eq 0) { break }
-    Start-Sleep -Seconds 2
+  #     Elevated target: start through the pre-registered highest-privilege task
+  #     so the new instance keeps admin rights with no UAC prompt.
+  $viaTask = $false
+  if ($wasElevated) {
+    $viaTask = Start-ViaElevatedTask $Exe
+    if ($viaTask) { Write-Log 'relaunch requested via elevated scheduled task' }
+    else { Write-Log 'elevated launcher task unavailable; falling back to a normal-privilege start' }
+  }
+  if ($viaTask) {
+    Start-Sleep -Seconds 4
+  } else {
+    $startArgs = @{ FilePath = $Exe; WorkingDirectory = [System.IO.Path]::GetDirectoryName($Exe); PassThru = $true }
+    if (-not [string]::IsNullOrWhiteSpace($RelaunchArgs)) { $startArgs.ArgumentList = $RelaunchArgs }
+    $started = $null
+    for ($attempt = 1; $attempt -le 2; $attempt++) {
+      $started = Start-Process @startArgs
+      Write-Log ('started "{0}" as pid {1} (attempt {2})' -f $Exe, $started.Id, $attempt)
+      Start-Sleep -Seconds 3
+      if (-not $started.HasExited) { break }
+      Write-Log ('pid {0} exited early with code {1}' -f $started.Id, $started.ExitCode)
+      if ($started.ExitCode -eq 0) { break }
+      Start-Sleep -Seconds 2
+    }
   }
   Set-Status 'started'
   Write-Log 'restart complete'
