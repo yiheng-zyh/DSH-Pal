@@ -102,6 +102,10 @@ fun ConnectionHelpScreen(initialKind: com.dsh.mobile.core.ConnectionProfile.Kind
     var showRoutes by remember { mutableStateOf(false) }
     var showInstall by remember { mutableStateOf(false) }
     var showAssistant by remember { mutableStateOf(false) }
+    // 「重启电脑端」：装完插件、或电脑端 DSH 卡死时的唯一远程出口。
+    var showRestart by remember { mutableStateOf(false) }
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val settings = remember { com.dsh.mobile.core.SettingsStore(context.applicationContext) }
     var selected by remember { mutableStateOf(when(initialKind) {
         // Index map must follow the guides list order (Relay now leads). Mismatched
         // indices here would open the wrong tutorial from every entry point.
@@ -133,9 +137,14 @@ fun ConnectionHelpScreen(initialKind: com.dsh.mobile.core.ConnectionProfile.Kind
                 SettingsItem("安装远程访问插件", if (showInstall) "收起安装步骤" else "已有远程访问入口可跳过") { showInstall = !showInstall }
                 SettingsDivider()
                 SettingsItem("让电脑上的 DSH 协助配置", if (showAssistant) "收起配置提示" else "查看并复制当前方案的提示词") { showAssistant = !showAssistant }
+                SettingsDivider()
+                // 插件装完必须重启 DSH 才会生效；而那时手机端往往正好连不上，
+                // 所以这个入口必须放在「电脑端准备」里，而不是埋在设置深处。
+                SettingsItem("重启电脑端 DSH", "装完插件或电脑端卡住时用；会短暂断开后自动重连") { showRestart = true }
             }
             if (showInstall) PluginInstallCard(profile) { profile = it }
             if (showAssistant) AiSetupCard(selected, profile)
+            if (showRestart) RemoteRestartDialog(settings) { showRestart = false }
             SelectionContainer {
                 Column {
                     guides[selected].sections.forEach { (title, body) ->

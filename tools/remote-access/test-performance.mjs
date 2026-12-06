@@ -7,9 +7,13 @@ test('CPU percentage uses counter differences and rejects missing intervals',()=
  assert.equal(cpuUsage({total:100,idle:50},{total:200,idle:75}),75);
  assert.equal(cpuUsage({total:100,idle:50},{total:100,idle:50}),null);
 });
-test('unsupported platforms do not launch a sampler',()=>{
- let launched=false;const monitor=createPerformanceMonitor({platform:'linux',startWorker(){launched=true}});
- assert.equal(monitor.snapshot().status,'unsupported');assert.equal(launched,false);monitor.close();
+test('non-Windows platforms never spawn the PowerShell sampler',()=>{
+ // Linux 现在走 /proc 采集器（见 test-performance-linux.mjs）；这里只守住「不拉起 Windows 采样器」。
+ let launched=false,closed=false;
+ const monitor=createPerformanceMonitor({platform:'linux',startWorker(){launched=true},
+  linuxMonitor:()=>({snapshot:()=>({schema:1,status:'warming'}),close(){closed=true;}})});
+ assert.equal(monitor.snapshot().status,'warming');assert.equal(launched,false);
+ monitor.close();assert.equal(closed,true);
 });
 test('one worker serves multiple viewers, bounded history and cleanup',async()=>{
  let count=0,killed=0,now=1000;

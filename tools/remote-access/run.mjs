@@ -10,6 +10,10 @@ import {applyTrustedHost} from './trust.mjs';
 import {advertisableAddresses,planDirectEntries} from './direct.mjs';
 import tls from 'node:tls';
 import {writeGatewayState} from './state.mjs';
+import {createNodeProber, REFRESH_INTERVAL_MS} from './nodes.mjs';
+import {createLocalPanel} from './local-panel.mjs';
+import {createRestartService} from './restart-service.mjs';
+import {openSakura, switchTunnelNode, requestTunnelRestart, consumeRestartRequest, OWNED_PREFIX} from './node-switch.mjs';
 
 const directory=dataDirectory();
 const config=validateConfig(JSON.parse(await fs.readFile(path.join(directory,'config.json'),'utf8')));
@@ -47,9 +51,32 @@ if(config.provider==='sakura'){
 // 任何提前求值都会撞上 TDZ（ReferenceError），表现为"进程在跑但端口没监听"。
 // 用 let 声明 + 延迟到实际调用时才读 gateway，是安全的。
 let gatewayRef=null;
+/**
+ * 樱花节点面板（探测 + 切换）。只在 sakura provider 且网关已起来之后才装配；
+ * 其它 provider 下保持 null，local-panel 的 handler 不会被挂上。
+ * 声明在 createGateway 之前，因为 handleLocal 闭包要引用它。
+ */
+let localPanel=null;
+let sakuraClient=null;
+/**
+ * 远程重启协调器。同样用 getter 延迟读取（TDZ 同 localPanel 那个坑）。
+ * 它必须活在**本进程**里：DSH 被它杀掉时本进程还在，进度事件才发得出去。
+ * PAL_RESTART_DRYRUN=1 时走演模式（不碰任何真实进程），专供 App 端联调 UI。
+ */
+let restartService=null;
 const published=publishedOrigin(config);
 const gateway=createGateway({publicOrigin:published,getTargetPort:()=>targetPort,
   getDirectEntries:()=>(gatewayRef?gatewayRef.liveDirectEntries():[]).filter(entry=>entry.listening),
+  // 本机节点面板的 HTTP 入口。网关先同步问 claims()「这条请求归你管吗」，
+  // 归它管就直接返回，不再转发给 DSH —— 面板不是 DSH 的页面。
+  //
+  // 注意传的是**getter**而不是 localPanel 本身：面板在 gateway.listen() 之后才装配，
+  // 若在这里直接取值，createGateway 求值时 localPanel 还是 null，入口会永久失效。
+  // 这与上面 getDirectEntries 用闭包延迟读 gatewayRef 是同一个坑，别踩第二次。
+  getLocalPanel:()=>localPanel,
+  // 远程重启控制面（/pal-control/*）。只在网关进程内活着，因此 DSH 重启期间
+  // 手机的进度流不会断；鉴权与限流在 restart-service.mjs 里。
+  getControlService:()=>restartService,
   // 把隧道客户端的真实状态交给网关，用于 /api/pair/status 的诊断注入。
   // 用户在 App 里就能看到「隧道被拒绝 + 原因」，不必再靠命令行排查。
   getTunnelState:()=>({clientState,clientReason,provider:config.provider,
@@ -58,8 +85,63 @@ const gateway=createGateway({publicOrigin:published,getTargetPort:()=>targetPort
 // Bind first: duplicate launch fails before creating any provider client.
 // 先接上引用再绑定端口：网关内部读直连清单时依赖 gatewayRef 已就绪。
 gatewayRef=gateway;
+restartService=createRestartService({
+  directory,
+  getTargetPort:()=>targetPort,
+  findDshPort,
+  dryRun:process.env.PAL_RESTART_DRYRUN==='1',
+  log:message=>console.log(message),
+});
 await gateway.listen(config.gatewayPort);
 console.log('Loopback gateway started; this does not establish business readiness.');
+/**
+ * 装配节点面板。
+ *
+ * 只对 sakura provider 生效：其它 provider（external / Cloudflare）没有「节点」
+ * 这个概念，挂一个空面板只会让用户困惑。失败也不影响隧道 —— 面板是运维便利，
+ * 不是隧道能不能用的前提，所以整段用 try 包住，出错只打日志。
+ */
+if(config.provider==='sakura'){
+  try{
+    sakuraClient=await openSakura(directory);
+    const prober=createNodeProber({
+      listNodes:()=>sakuraClient.listNodes(),
+      // 服务入口探测用**真实的发布地址**：这是唯一能代表「手机现在打不打得开」的指标。
+      // 注意不能拿 published 去测候选节点 —— 免费节点的端口是全用户共用的，
+      // 测到的是别人的隧道（2026-11-28 实测：frp-oil.com:12451 证书 CN 是 *.h9a764174）。
+      serviceOrigin:()=>published,
+      intervalMs:REFRESH_INTERVAL_MS,
+      log:message=>console.log(message),
+    });
+    localPanel=createLocalPanel({
+      prober,
+      client:sakuraClient,
+      tunnelId:config.tunnelId,
+      switchNode:nodeId=>switchTunnelNode({
+        client:sakuraClient,tunnelId:config.tunnelId,nodeId,
+        writeRestartSignal:()=>requestTunnelRestart(directory),
+      }),
+    });
+    // 启动后先探一轮，用户不必先点「刷新」才有东西看。
+    void prober.refresh();
+    /**
+     * 每 5 分钟自动刷新一次（用户明确要求）。
+     *
+     * 为什么用 unref()：这个定时器不能拖住进程退出。
+     * 网关的生命周期由外层 while 循环管，定时器只是附属功能 ——
+     * 加了 unref 之后，进程要停的时候不会被它卡住。
+     *
+     * 为什么不用 while 循环里判断 stale()：那个循环 5 秒转一次，
+     * 靠它触发探测会让实际间隔变成「5 分钟 + 最多 5 秒」，而且逻辑散在两处。
+     * 独立定时器语义更清楚，也不会因为某轮 update() 变慢而漂移。
+     */
+    const probeTimer=setInterval(()=>{void prober.refresh();},REFRESH_INTERVAL_MS);
+    probeTimer.unref?.();
+    console.log(`Node panel: ${localPanel.launchUrl(config.gatewayPort)}`);
+  }catch(error){
+    console.log(`Node panel disabled: ${String(error?.message??error).slice(0,160)}`);
+  }
+}
 function startClient(){
   if(config.provider!=='sakura'||child||stopping)return;
   const env={...process.env,NATFRP_TOKEN:token,NATFRP_TARGET:String(config.tunnelId)};
@@ -142,6 +224,34 @@ function probePublicOrigin(){
 }
 
 async function update(){
+  /**
+   * 处理「节点迁移后请求重启 frpc」。
+   *
+   * 为什么必须在 run.mjs 里做：只有父进程能安全地 kill 子进程并重新 spawn，
+   * 同时把重试计数、clientState、publicProbe 一并归位。面板那边只写信号文件。
+   *
+   * 为什么不能只靠 frpc 的 --watch 自行重连：隧道在樱花侧的节点归属是服务端
+   * 按隧道 ID 下发的，frpc 子进程只有在**重新登录**时才会拿到新节点地址。
+   * 现有实现里 startClient() 只在 child===null 时启动，所以迁移后若不主动结束
+   * 旧子进程，它会一直连着旧节点 —— 表现为「面板显示已迁走，页面却还是不通」。
+   */
+  if(config.provider==='sakura'){
+    const restart=await consumeRestartRequest(directory);
+    if(restart.requested){
+      console.log(`Tunnel restart requested (${restart.reason||'unspecified'}); reconnecting to the migrated node.`);
+      // 主动结束子进程：exit 回调会把 child 置空，下一轮 update() 自动重新 startClient()。
+      // 这里**不**直接 startClient()，让既有的「exit → 退避 → 重启」状态机跑完整流程，
+      // 避免出现两个 frpc 同时连同一条隧道（frpc 会报 proxy conflict）。
+      if(child){
+        try{child.kill();}catch{}
+      }
+      // 迁移刚发生，旧节点上的 TLS 探测结论立刻作废，否则面板会显示「入口正常」
+      // 而实际上连接正在重建。
+      publicProbe={ok:null,detail:'',at:0};
+      clientState='waiting-to-retry';
+      clientReason='节点已迁移，正在重连';
+    }
+  }
   // 主动探测外部入口的 TLS 可用性（每 30 秒一次，失败不影响其它逻辑）。
   // 为什么要自己探：frpc 只保证"连上节点"，auto_https 没生效时服务端仍只回
   // 明文 501，浏览器侧表现为 ERR_SSL_PROTOCOL_ERROR（2026-11-04 两次复现）。

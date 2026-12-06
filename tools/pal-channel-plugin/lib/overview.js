@@ -28,6 +28,7 @@ import { promisify } from 'node:util';
 // 必须与网关共用同一套地址判据（含 Teredo/WSL/Docker 等接口黑名单），
 // 否则面板会算出「3 个公网地址」而网关只绑 2 个，用户会以为有地址没生效。
 import { advertisableAddresses, isGlobalIPv6, isPrivateIPv4 } from '../../remote-access/direct.mjs';
+import { dataDir } from '../../remote-access/paths.mjs';
 
 const execute = promisify(execFile);
 
@@ -36,15 +37,21 @@ const GATEWAY_STALE_MS = 20000;
 
 /**
  * remote-access 工具的数据目录。
+ * 解析规则统一由 `remote-access/paths.mjs` 决定（Windows 用 %LOCALAPPDATA%，
+ * Linux 用 $XDG_DATA_HOME / ~/.local/share），这里只负责兜住「拿不到目录」。
  * @param env - 便于测试注入；默认 process.env
- * @returns 绝对路径；非 Windows 或没有 LOCALAPPDATA 时 null
+ * @param platform - 便于测试注入；默认 process.platform
+ * @returns 绝对路径；Windows 上连 LOCALAPPDATA 都没有时 null
  */
-export function remoteAccessDirectory(env = process.env) {
+export function remoteAccessDirectory(env = process.env, platform = process.platform) {
   if (typeof env.DSHPAL_REMOTE_ACCESS_DIR === 'string' && env.DSHPAL_REMOTE_ACCESS_DIR) {
     return env.DSHPAL_REMOTE_ACCESS_DIR;
   }
-  if (process.platform !== 'win32' || !env.LOCALAPPDATA) return null;
-  return path.join(env.LOCALAPPDATA, 'DSHPal', 'remote-access');
+  try {
+    return dataDir(env, platform);
+  } catch {
+    return null;
+  }
 }
 
 /** 读 JSON；不存在或损坏一律 undefined —— 一个坏文件不能拖垮整块总览。 */
@@ -84,6 +91,27 @@ const WIREGUARD_CANDIDATES = [
   'C:\\Program Files (x86)\\WireGuard\\wireguard.exe',
 ];
 
+/**
+ * Linux/macOS 上同理：发行版装哪儿都有可能，所以逐个试常见路径，
+ * 都试不到再退回 PATH（见 probeTailscale / probeWireGuard 里的 which 分支）。
+ */
+const TAILSCALE_CANDIDATES_POSIX = [
+  '/usr/bin/tailscale',
+  '/usr/local/bin/tailscale',
+  '/usr/sbin/tailscale',
+  '/opt/bin/tailscale',
+  '/snap/bin/tailscale',
+];
+
+/** `wg` 是内核态 WireGuard 的用户态工具；`wireguard-go` 是纯用户态实现。 */
+const WIREGUARD_CANDIDATES_POSIX = [
+  '/usr/bin/wg',
+  '/usr/local/bin/wg',
+  '/usr/bin/wireguard-go',
+  '/usr/local/bin/wireguard-go',
+  '/usr/sbin/wireguard-go',
+];
+
 async function fileExists(file) {
   try {
     await fs.access(file);
@@ -101,7 +129,8 @@ async function fileExists(file) {
  */
 export async function probeTailscale({
   executeImpl = execute,
-  candidates = TAILSCALE_CANDIDATES,
+  platform = process.platform,
+  candidates = platform === 'win32' ? TAILSCALE_CANDIDATES : TAILSCALE_CANDIDATES_POSIX,
   timeoutMs = 4000,
 } = {}) {
   let exe = null;
@@ -162,7 +191,10 @@ export async function probeTailscale({
     return {
       installed: true,
       running: false,
-      detail: `Tailscale 已安装，但读不到运行状态（${String(error?.message ?? error).slice(0, 80)}）`,
+      detail: platform === 'win32'
+        ? `Tailscale 已安装，但读不到运行状态（${String(error?.message ?? error).slice(0, 80)}）`
+        // Linux 上读状态通常要 root 或 tailscale operator，这句提示能省掉一轮来回。
+        : `Tailscale 已安装，但读不到运行状态（${String(error?.message ?? error).slice(0, 80)}；Linux 上试 sudo tailscale status）`,
     };
   }
 }
@@ -171,12 +203,14 @@ export async function probeTailscale({
  * 探测电脑侧的 WireGuard 准备情况。
  *
  * 手机 App 的「内置 WireGuard」是**客户端**；它要连的是电脑上跑着的服务端。
- * 所以「电脑准备好了」= 有运行中的 `WireGuardTunnel$<名字>` 服务，光装客户端不算。
+ * 所以「电脑准备好了」= 真的有活着的中继：Windows 看 `WireGuardTunnel$<名字>` 服务，
+ * Linux 看 `wg show interfaces`（`wg` 要 root，读不到就如实说读不到）。光装客户端不算。
  * WireGuard 没有"登录账号"概念（靠公钥对），这里不编造账号字段。
  */
 export async function probeWireGuard({
   executeImpl = execute,
-  candidates = WIREGUARD_CANDIDATES,
+  platform = process.platform,
+  candidates = platform === 'win32' ? WIREGUARD_CANDIDATES : WIREGUARD_CANDIDATES_POSIX,
   timeoutMs = 4000,
 } = {}) {
   let installed = false;
@@ -188,28 +222,51 @@ export async function probeWireGuard({
   }
   if (!installed) {
     try {
-      await executeImpl('wireguard', ['/help'], { timeout: timeoutMs, windowsHide: true });
-      installed = true;
+      if (platform === 'win32') {
+        await executeImpl('wireguard', ['/help'], { timeout: timeoutMs, windowsHide: true });
+        installed = true;
+      } else {
+        // Linux 上没有 wireguard.exe 这种统一入口，用 which 认 `wg`。
+        const { stdout } = await executeImpl('which', ['wg'], { timeout: timeoutMs, windowsHide: true });
+        installed = String(stdout ?? '').trim() !== '';
+      }
     } catch {
       // 没装。
     }
   }
   if (!installed) {
-    return { installed: false, serving: false, tunnels: [], detail: '电脑上没有安装 WireGuard' };
+    return {
+      installed: false,
+      serving: false,
+      tunnels: [],
+      detail: platform === 'win32' ? '电脑上没有安装 WireGuard' : '电脑上没有安装 WireGuard（找不到 wg）',
+    };
   }
   let tunnels = [];
+  /** Linux 上 `wg` 要 root；读失败和「确实没隧道」是两件事，不能混成一句。 */
+  let unreadable = false;
   try {
-    const { stdout } = await executeImpl('sc.exe', ['query', 'type=', 'service', 'state=', 'all'], {
-      timeout: timeoutMs,
-      windowsHide: true,
-      maxBuffer: 4 * 1024 * 1024,
-    });
-    tunnels = String(stdout ?? '')
-      .split(/\r?\n/)
-      .map((line) => line.match(/WireGuardTunnel\$([^\s]+)/)?.[1])
-      .filter(Boolean);
+    if (platform === 'win32') {
+      const { stdout } = await executeImpl('sc.exe', ['query', 'type=', 'service', 'state=', 'all'], {
+        timeout: timeoutMs,
+        windowsHide: true,
+        maxBuffer: 4 * 1024 * 1024,
+      });
+      tunnels = String(stdout ?? '')
+        .split(/\r?\n/)
+        .map((line) => line.match(/WireGuardTunnel\$([^\s]+)/)?.[1])
+        .filter(Boolean);
+    } else {
+      const { stdout } = await executeImpl('wg', ['show', 'interfaces'], {
+        timeout: timeoutMs,
+        windowsHide: true,
+        maxBuffer: 1024 * 1024,
+      });
+      tunnels = String(stdout ?? '').split(/\s+/).filter(Boolean);
+    }
   } catch {
-    // 查不到服务列表就当没有隧道，下面如实说明。
+    // 查不到就当没有隧道，下面如实说明（Linux 上多半是权限不够）。
+    unreadable = platform !== 'win32';
   }
   const serving = tunnels.length > 0;
   return {
@@ -218,15 +275,17 @@ export async function probeWireGuard({
     tunnels,
     detail: serving
       ? `WireGuard 隧道运行中（${tunnels.join('、')}）`
-      : '已安装 WireGuard，但电脑上没有运行中的隧道 —— 手机连不进来',
+      : unreadable
+        ? '已安装 WireGuard，但读不到隧道列表（Linux 上需要 root：sudo wg show）'
+        : '已安装 WireGuard，但电脑上没有运行中的隧道 —— 手机连不进来',
   };
 }
 
 /** 汇总电脑侧的组网通道准备情况（只查电脑，不查手机）。 */
-export async function collectMesh({ executeImpl = execute } = {}) {
+export async function collectMesh({ executeImpl = execute, platform = process.platform } = {}) {
   const [tailscale, wireguard] = await Promise.all([
-    probeTailscale({ executeImpl }),
-    probeWireGuard({ executeImpl }),
+    probeTailscale({ executeImpl, platform }),
+    probeWireGuard({ executeImpl, platform }),
   ]);
   return { tailscale, wireguard };
 }
@@ -542,8 +601,10 @@ export function helpForChannel(channel, { mesh = null } = {}) {
  *
  * 面板里只放精简步骤；长文和图示在 docs/connections.md。
  */
-export function installForChannel(channel) {
+export function installForChannel(channel, platform = process.platform) {
   const docUrl = 'https://github.com/yiheng-zyh/DSH-Pal/blob/main/docs/connections.md';
+  /** 这两个步骤原来写死了 `.cmd` / `.ps1`，在 Linux 上照抄会找不到文件。 */
+  const windows = platform === 'win32';
   switch (channel?.id) {
     case 'domestic':
       return {
@@ -551,10 +612,16 @@ export function installForChannel(channel) {
         steps: [
           '注册并实名：打开 natfrp.com 注册账号，完成实名认证（免费用户也要实名）。',
           '创建隧道：管理面板 → 隧道 → 新建，记下「节点 ID」和「隧道 ID」。',
-          '保存访问密钥：在项目目录双击 tools/remote-access/save-sakura-token.cmd，粘贴管理面板里的访问密钥。',
+          windows
+            ? '保存访问密钥：在项目目录双击 tools/remote-access/save-sakura-token.cmd，粘贴管理面板里的访问密钥。'
+            : '保存访问密钥：没有 .cmd 入口，进 tools/remote-access 目录执行 node -e "import(\'./secure-store.mjs\').then(m=>m.saveSakuraToken(process.argv[1]))" <访问密钥>（有 age/openssl 就加密，都没有则是 0600 明文，面板会如实标注）。',
           '生成配置：node tools/remote-access/setup-sakura.mjs <隧道ID>，然后 node tools/remote-access/configure.mjs',
-          '启动网关：node tools/remote-access/run.mjs（长期用就再跑 install-autostart.ps1 设成开机自启）。',
-          '回到本页刷新，这条应变成「当前使用」；再用 node tools/remote-access/show-pair.mjs 出二维码给手机扫。',
+          windows
+            ? '启动网关：node tools/remote-access/run.mjs（长期用就再跑 install-autostart.ps1 设成开机自启）。'
+            : '启动网关：node tools/remote-access/run.mjs（长期用就 node tools/remote-access/install-linux.mjs --install 装成 systemd 用户服务）。',
+          windows
+            ? '回到本页刷新，这条应变成「当前使用」；再用 node tools/remote-access/show-pair.mjs 出二维码给手机扫。'
+            : '回到本页刷新，这条应变成「当前使用」；配对用 node tools/remote-access/show-pair.mjs --print-url 打印深链/链接（Linux 上没有二维码弹窗，手机从聊天里点链接或粘贴）。',
         ],
         docUrl,
       };
@@ -575,7 +642,9 @@ export function installForChannel(channel) {
           '先确认两端都有公网 IPv6：电脑跑 curl -6 https://api6.ipify.org 有地址返回；手机在浏览器打开 test-ipv6.com 看 IPv6 一栏。',
           '电脑开启直连入口：node tools/remote-access/configure-direct.mjs --ipv6（默认是关闭的，要显式开）。',
           '路由器放行该端口的 TCP 入站（IPv6 不需要端口映射，但很多路由器默认开 IPv6 防火墙）。',
-          '生成二维码：node tools/remote-access/show-pair.mjs --via ipv6，手机 App 选「IPv6 直连」扫码。',
+          windows
+            ? '生成二维码：node tools/remote-access/show-pair.mjs --via ipv6，手机 App 选「IPv6 直连」扫码。'
+            : '出配对链接：node tools/remote-access/show-pair.mjs --via ipv6 --print-url（Linux 上没有二维码弹窗，把输出的 deepLink 发到手机点开，App 选「IPv6 直连」）。',
           '不用时关掉：node tools/remote-access/configure-direct.mjs --off（公网地址等于多一个暴露面）。',
         ],
         docUrl,
@@ -586,7 +655,9 @@ export function installForChannel(channel) {
         steps: [
           '让手机和电脑连同一个 Wi-Fi/路由器。',
           '电脑开启局域网入口：node tools/remote-access/configure-direct.mjs --lan',
-          '生成二维码：node tools/remote-access/show-pair.mjs --via lan（多网卡时加 --address <手机所在网段的电脑IP>）。',
+          windows
+            ? '生成二维码：node tools/remote-access/show-pair.mjs --via lan（多网卡时加 --address <手机所在网段的电脑IP>）。'
+            : '出配对链接：node tools/remote-access/show-pair.mjs --via lan --print-url（多网卡时加 --address <手机所在网段的电脑IP>；Linux 上没有二维码弹窗，把 deepLink 发到手机点开）。',
           '手机 App 选「Wi-Fi 直连」扫码；出门后这条不可用，属正常。',
         ],
         docUrl,
@@ -626,8 +697,12 @@ export function installForChannel(channel) {
  * @param directSnapshot - collectDirect 的返回值
  * @param addresses - globalIpv6Addresses 的返回值
  * @param meshSnapshot - collectMesh 的返回值（电脑侧组网准备情况）
+ * @param platform - 影响安装步骤里给的是 Windows 入口还是 Linux 入口；默认 process.platform
  */
-export function buildChannelOverview({ tunnel, directSnapshot, addresses = [], meshSnapshot = null, custom = null }) {
+export function buildChannelOverview({
+  tunnel, directSnapshot, addresses = [], meshSnapshot = null, custom = null,
+  platform = process.platform,
+}) {
   const channels = [];
 
   // ---- 隧道通道（公网）------------------------------------------------------
@@ -705,7 +780,7 @@ export function buildChannelOverview({ tunnel, directSnapshot, addresses = [], m
     channels: channels.map((channel) => ({
       ...channel,
       help: helpForChannel(channel, { mesh: meshSnapshot }),
-      install: installForChannel(channel),
+      install: installForChannel(channel, platform),
     })),
     checks: {
       ipv6: {

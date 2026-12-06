@@ -178,6 +178,8 @@ fun ShellScreen(
     var autoReloadAttempts by remember(loadUrl) { mutableStateOf(0) }
     var lastNudge by remember { mutableStateOf(-30_000L) }
     val healthWindow = remember(loadUrl, network.revision) { com.dsh.mobile.core.HealthWindow() }
+    // 空白页自愈：按入口重置，换入口等于换了「正常的定义」。
+    val mountWatchdog = remember(loadUrl) { com.dsh.mobile.core.PageMountWatchdog() }
 
     // ---- 日志可观测性接线：阶段机 sink / Nav 看门狗 / 网络环境快照 ----
     // The stage machine is the backbone of the new log format. Every `Stage:` line
@@ -272,6 +274,7 @@ fun ShellScreen(
         pageLoaded = false
         mainDocumentFailed = false
         autoReloadAttempts = 0
+        mountWatchdog.reset()
         loadAttempt++
         com.dsh.mobile.core.RunLog.info("Connection", "manual retry attempt=$loadAttempt")
         webViewRef?.let { com.dsh.mobile.ui.web.reloadPairedPage(it) }
@@ -390,6 +393,40 @@ fun ShellScreen(
                                 com.dsh.mobile.core.RunLog.info("Connection", "safe automatic reload; no draft or transfer")
                                 com.dsh.mobile.ui.web.reloadPairedPage(view)
                             } else com.dsh.mobile.core.RunLog.info("Connection", "automatic reload deferred; preserving input or active transfer")
+                        }
+                    }
+                }
+            }
+            // —— 空白页自愈：网络全绿、页面却什么都没渲染 ——
+            //
+            // 这是「电脑端重启后手机端只剩壁纸」那条故障的正解。旧的恢复链路全部
+            // 以 `!socketConnected` 为前提，而那时候 socket 是通的、业务接口也通，
+            // 于是所有分支都被跳过，界面永远空着。这里改成只看 DOM：
+            // 探针顺手报回 mount 状态，空白超过窗口就刷新页面，与网络状态无关。
+            //
+            // 保护条件一条都不少（草稿/上传/任务进行中/配对页/不是同一入口），
+            // 并且 `mount == null`（老脚本或探针超时）一律不动 —— 宁可不刷新，
+            // 也不能在用户正常使用时把页面刷掉。
+            val mountNow = result.mount
+            if (mountNow != null && mountNow.looksAlive) mountWatchdog.reset()
+            val mountView = webViewRef
+            val mountBlocked = !appVisible || authLost || !pageLoaded || mainDocumentFailed ||
+                task.isLive || business.loadingResources > 0 || mountView == null ||
+                !mountView.isAttachedToWindow ||
+                !com.dsh.mobile.core.WebFilePolicy.sameOrigin(mountView.url.orEmpty(), settings.baseUrl)
+            if (settings.autoReconnect && !mountBlocked && mountView != null) {
+                val decision = mountWatchdog.observe(mountNow, now, blocked = false)
+                if (decision.reload) {
+                    com.dsh.mobile.ui.web.hasUnsavedDraft(mountView) { draft ->
+                        mountView.evaluateJavascript("!!(window.__DSH_NATIVE_ACTIVITY__ && window.__DSH_NATIVE_ACTIVITY__.busy()) || !!(window.DshFiles && DshFiles.hasPendingTransfer()) || !!(window.__DSH_PENDING_WRITES__ && window.__DSH_PENDING_WRITES__()) || Array.from(document.querySelectorAll('input[type=file]')).some(x=>x.files && x.files.length)") { busy ->
+                            if (!draft && busy == "false" && appVisible && mountView.isAttachedToWindow) {
+                                mountWatchdog.commit(android.os.SystemClock.elapsedRealtime())
+                                mainDocumentFailed = false; loadError = null; loadAttempt++
+                                com.dsh.mobile.core.RunLog.info("Connection", "blank page self-heal: ${decision.reason}")
+                                com.dsh.mobile.ui.web.reloadPairedPage(mountView)
+                            } else {
+                                com.dsh.mobile.core.RunLog.info("Connection", "blank page self-heal deferred; preserving input or active transfer")
+                            }
                         }
                     }
                 }

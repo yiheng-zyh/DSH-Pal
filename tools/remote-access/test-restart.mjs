@@ -1,0 +1,166 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import {createRestartService,splitCommandLine,isDshProcess} from './restart-service.mjs';
+
+/**
+ * 远程重启协调器的行为测试。
+ *
+ * 全部跑在 dry-run + 假 DSH 上：**绝不允许**在测试里真去 taskkill 用户正在用的
+ * DSH —— 那会把当前对话自己杀掉，还验证不了任何东西。
+ * 假 DSH 只实现一个 `POST /api/session/list`：带 good cookie 回 200（等价「已登录」），
+ * 其它回 401。这样「鉴权必须是 DSH 说了算」这条不变量被真的测到，而不是打桩绕过。
+ */
+
+function fakeDsh(){
+  return new Promise(resolve=>{
+    const server=http.createServer((req,res)=>{
+      if(req.method==='POST'&&req.url==='/api/session/list'){
+        req.resume();
+        req.on('end',()=>{
+          const cookie=String(req.headers.cookie||'');
+          if(!cookie.includes('good')){
+            const body=JSON.stringify({ok:false,error:'unauthorized'});
+            res.writeHead(401,{'content-type':'application/json','content-length':Buffer.byteLength(body)});
+            res.end(body);
+            return;
+          }
+          const body=JSON.stringify({result:{ok:true,value:{items:[]}}});
+          res.writeHead(200,{'content-type':'application/json','content-length':Buffer.byteLength(body)});
+          res.end(body);
+        });
+        return;
+      }
+      res.writeHead(404);res.end();
+    });
+    server.listen(0,'127.0.0.1',()=>resolve({server,port:server.address().port}));
+  });
+}
+
+function startControl(service){
+  return new Promise(resolve=>{
+    const server=http.createServer((req,res)=>{
+      const pathname=new URL(req.url,'http://127.0.0.1').pathname;
+      assert.equal(service.claims(pathname),true);
+      void service.handle(req,res,pathname);
+    });
+    server.listen(0,'127.0.0.1',()=>resolve({server,port:server.address().port}));
+  });
+}
+
+function call(port,{method='GET',path:target='',headers={},body=null}={}){
+  return new Promise((resolve,reject)=>{
+    const req=http.request({host:'127.0.0.1',port,path:target,method,headers},res=>{
+      const chunks=[];
+      res.on('data',chunk=>chunks.push(chunk));
+      res.on('end',()=>resolve({status:res.statusCode,headers:res.headers,body:Buffer.concat(chunks).toString('utf8')}));
+    });
+    req.on('error',reject);
+    req.setTimeout(8000,()=>{req.destroy();reject(Error('timeout'));});
+    if(body)req.write(body);
+    req.end();
+  });
+}
+
+/** 读到 done/failed 或超时，返回收集到的 SSE 事件。 */
+function waitEvents(port,runId,timeoutMs=12000){
+  return new Promise((resolve,reject)=>{
+    const events=[];
+    const req=http.request({host:'127.0.0.1',port,path:`/pal-control/events?run=${runId}`},res=>{
+      if(res.statusCode!==200){reject(Error(`events http ${res.statusCode}`));return;}
+      let buffer='';
+      res.on('data',chunk=>{
+        buffer+=chunk.toString('utf8');
+        let index;
+        while((index=buffer.indexOf('\n\n'))>=0){
+          const frame=buffer.slice(0,index);
+          buffer=buffer.slice(index+2);
+          const data=frame.split('\n').filter(line=>line.startsWith('data: ')).map(line=>line.slice(6)).join('');
+          if(!data)continue;
+          const parsed=JSON.parse(data);
+          events.push(parsed);
+          if(parsed.phase==='done'||parsed.phase==='failed'){res.destroy();resolve(events);return;}
+        }
+      });
+      res.on('error',()=>{});
+    });
+    req.on('error',reject);
+    setTimeout(()=>{req.destroy();resolve(events);},timeoutMs).unref();
+    req.end();
+  });
+}
+
+test('命令行拆分与进程识别只认 DSH 本体',()=>{
+  assert.deepEqual(splitCommandLine('"C:\\a b\\DeepSeek Harness.exe" --profile desktop'),['C:\\a b\\DeepSeek Harness.exe','--profile','desktop']);
+  assert.deepEqual(splitCommandLine(''),[]);
+  assert.equal(isDshProcess({name:'DeepSeek Harness.exe',command:'"C:\\x\\DeepSeek Harness.exe" --profile desktop'}),true);
+  assert.equal(isDshProcess({name:'node.exe',command:'node "C:\\y\\dsh-desktop-host\\lib\\index.js"'}),true);
+  // 同名但不是 DSH：不能被杀
+  assert.equal(isDshProcess({name:'DeepSeekChat.exe',command:'"C:\\x\\DeepSeekChat.exe"'}),false);
+  assert.equal(isDshProcess({name:'chrome.exe',command:'chrome --app=D:/ds/foo'}),false);
+});
+
+test('控制面：无授权拒绝、授权后有进度、限流生效',async()=>{
+  const dsh=await fakeDsh();
+  const directory=await fs.mkdtemp(path.join(os.tmpdir(),'pal-restart-'));
+  const service=createRestartService({
+    directory,
+    getTargetPort:()=>dsh.port,
+    findDshPort:async()=>null,
+    dryRun:true,
+    log:()=>{},
+  });
+  const control=await startControl(service);
+  try{
+    // 1) 没有 Cookie：必须 401，且不能产生任何 run
+    const denied=await call(control.port,{method:'POST',path:'/pal-control/restart',headers:{'content-length':'0'}});
+    assert.equal(denied.status,401);
+    assert.equal(JSON.parse(denied.body).error,'auth-required');
+
+    // 2) 伪造 Cookie（DSH 会回 401）：同样拒绝 —— 鉴权判据是 DSH，不是我们自己猜
+    const forged=await call(control.port,{method:'POST',path:'/pal-control/restart',headers:{cookie:'pal=bad','content-length':'0'}});
+    assert.equal(forged.status,401);
+
+    // 3) 真 Cookie：202 + runId
+    const accepted=await call(control.port,{method:'POST',path:'/pal-control/restart',headers:{cookie:'pal=good','content-length':'0'}});
+    assert.equal(accepted.status,202);
+    const payload=JSON.parse(accepted.body);
+    assert.equal(payload.ok,true);
+    assert.match(payload.runId,/^[0-9a-f]{32}$/);
+
+    // 4) 进度流：阶段必须按序覆盖 accepted→stopping→stopped→launching→listening→ready→done
+    const events=await waitEvents(control.port,payload.runId);
+    const phases=events.map(event=>event.phase);
+    assert.equal(phases[0],'accepted');
+    assert.equal(phases.at(-1),'done');
+    for(const expected of ['stopping','stopped','launching','listening','ready'])assert.ok(phases.includes(expected),`缺少阶段 ${expected}`);
+    assert.ok(events.every(event=>event.runId===payload.runId));
+
+    // 5) 进度必须落盘（网关自己可能被看门狗重启，历史不能在内存里丢）
+    const saved=JSON.parse(await fs.readFile(path.join(directory,'restart-progress.json'),'utf8'));
+    assert.equal(saved.phase,'done');
+    assert.equal(saved.steps.at(-1).phase,'done');
+
+    // 6) 限流：紧接着第二次必须 429
+    const limited=await call(control.port,{method:'POST',path:'/pal-control/restart',headers:{cookie:'pal=good','content-length':'0'}});
+    assert.equal(limited.status,429);
+    assert.equal(JSON.parse(limited.body).error,'rate-limited');
+
+    // 7) 未知 runId 取进度：404（runId 就是能力凭据，猜不到就看不到）
+    const unknown=await call(control.port,{path:'/pal-control/events?run=deadbeef'});
+    assert.equal(unknown.status,404);
+
+    // 8) status：带 runId 可读，不带且无 Cookie 必须 401
+    const statusOk=await call(control.port,{path:`/pal-control/status?run=${payload.runId}`});
+    assert.equal(statusOk.status,200);
+    assert.equal(JSON.parse(statusOk.body).run.phase,'done');
+    const statusDenied=await call(control.port,{path:'/pal-control/status'});
+    assert.equal(statusDenied.status,401);
+  }finally{
+    control.server.close();dsh.server.close();
+    await fs.rm(directory,{recursive:true,force:true});
+  }
+});

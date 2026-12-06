@@ -148,9 +148,59 @@ export async function findDshPort({preferred,discoverPorts=windowsDshPorts}={}){
  * 列出本机由 DSH 进程持有的监听端口。
  *
  * 只检查 DSH 自己的进程，绝不扫描无关的本地服务。
+ *
+ * 【为什么按平台分派（2026-11-26 NAS 移植）】
+ * Windows 用 CIM 查 `DeepSeek Harness.exe` 的 PID，再取它监听的端口。
+ * Linux 上没有这个名字的进程（容器里跑的是 node），但可以更简单地做到：
+ *   - 本机（含容器内）直接读 /proc/net/tcp 里 LISTEN 的端口，再逐个指纹校验；
+ *   - 指纹校验（checkDshPort）本身已经足够严格，不会误判无关服务。
+ * 这一路还有一个额外好处：容器内只需要知道"我监听了哪些口"，不依赖 ps/netstat。
  */
 export async function windowsDshPorts(){
-  if(process.platform!=='win32')return [];
+  if(process.platform==='win32')return windowsPorts();
+  return posixListeningPorts();
+}
+
+/**
+ * POSIX：从 /proc 读本机 LISTEN 端口。
+ *
+ * 只取 127.0.0.1 / ::1 绑定的口 —— DSH 默认只绑回环（`--host 127.0.0.1`），
+ * 也避免把数据库、代理之类对外服务卷进来。读不到 /proc 时返回空数组，
+ * 由调用方（findDshPort）退回「只信 preferred 端口」，不做任何猜测。
+ *
+ * @returns {Promise<number[]>}
+ */
+export async function posixListeningPorts(){
+  const fs=await import('node:fs/promises');
+  const ports=new Set();
+  // /proc/net/tcp = IPv4，/proc/net/tcp6 = IPv6。格式：sl local_address rem_address st ...
+  for(const file of ['/proc/net/tcp','/proc/net/tcp6']){
+    let text;
+    try{text=await fs.readFile(file,'utf8');}catch{continue;}
+    for(const line of text.split('\n').slice(1)){
+      const fields=line.trim().split(/\s+/);
+      if(fields.length<4)continue;
+      // st === '0A' 表示 LISTEN
+      if(fields[3]!=='0A')continue;
+      const local=fields[1];
+      const colon=local.lastIndexOf(':');
+      if(colon<0)continue;
+      const port=parseInt(local.slice(colon+1),16);
+      if(!Number.isInteger(port)||port<1024||port>65535)continue;
+      // 本地地址：IPv4 是 8 位 hex，IPv6 是 32 位。只收回环绑定。
+      const addr=local.slice(0,colon).toUpperCase();
+      const isLoopbackV4=addr==='0100007F';                       // 127.0.0.1
+      const isLoopbackV6=addr==='00000000000000000000000001000000'  // ::1
+        ||addr==='0000000000000000FFFF00000100007F';                // ::ffff:127.0.0.1
+      const isAnyV4=addr==='00000000';
+      const isAnyV6=addr==='00000000000000000000000000000000';
+      if(isLoopbackV4||isLoopbackV6||isAnyV4||isAnyV6)ports.add(port);
+    }
+  }
+  return [...ports].sort((a,b)=>a-b);
+}
+
+async function windowsPorts(){
   const {execFile}=await import('node:child_process');
   const {promisify}=await import('node:util');
   const execute=promisify(execFile);

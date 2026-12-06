@@ -243,7 +243,13 @@ class DshBridge(
                 val data=parsed.optJSONObject("payload") ?: return
                 val id=data.optString("id")
                 val status=data.optInt("status").takeIf {it in 100..599}
-                val result=com.dsh.mobile.core.Reachability(status,data.optLong("elapsedMs").coerceIn(0,60_000),data.optString("error").takeIf {it.isNotBlank() && it!="null"})
+                val result=com.dsh.mobile.core.Reachability(
+                    status = status,
+                    elapsedMs = data.optLong("elapsedMs").coerceIn(0,60_000),
+                    error = data.optString("error").takeIf {it.isNotBlank() && it!="null"},
+                    // 页面空白自愈的唯一判据：探针顺手报回 DOM 有没有东西。
+                    mount = com.dsh.mobile.core.MountState.parse(data.optString("mount")),
+                )
                 post {pageProbeCallbacks.remove(id)?.invoke(result)}
             }
             "quick-reply-result" -> {

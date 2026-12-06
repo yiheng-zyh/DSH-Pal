@@ -116,6 +116,84 @@ window.__ModuleLoader__.load({
         "切换只决定对外公布哪一个地址（二维码和新配对指向哪条），" +
         "不会改已配对设备正在用的地址，也不会让它们掉线。" +
         "隧道进程是否在后台运行由系统决定，与这里的选择无关。",
+      // ---- Sakura nodes (inside the domestic frp card) ----
+      nodesTitle: "Line node",
+      nodesHint: "Switch to multi-line when a single-carrier node is unreachable. Control is measured here; carriers are estimated.",
+      nodesLoading: "Probing",
+      nodesEmpty: "No data",
+      nodesRefresh: "Refresh",
+      nodesRefreshing: "Probing",
+      nodesSwitch: "Switch",
+      nodesSwitchConfirm: "Confirm",
+      nodesCurrent: "Current",
+      nodesRecommended: "Best",
+      nodesControl: "Control",
+      nodesLoad: "Load",
+      nodesUnreachable: "down",
+      nodesService: "Service",
+      nodesServiceOk: "up",
+      nodesServiceBad: "down",
+      nodesSwitching: "Switching",
+      nodesSwitched: "Switched; frpc reconnects shortly",
+      nodesSwitchFailed: "Switch failed",
+      nodesNotConfigured: "No Sakura tunnel configured",
+      nodesMulti: "Multi",
+      nodesUnicom: "Unicom",
+      nodesTelecom: "Telecom",
+      nodesMobile: "Mobile",
+      nodesUnknownCarrier: "Unknown",
+      nodesProbeJustNow: "Probed just now",
+      nodesProbePrefix: "Probed",
+      nodesAgeJustNow: "just now",
+      nodesAgeMinutes: "min ago",
+      nodesAgeStale: "stale",
+      nodesBasis: "Baseline",
+      nodesCross: "cross",
+      nodesColNode: "Node",
+      nodesColCarrier: "Line",
+      nodesColControl: "Ctrl",
+      nodesColLoad: "Load",
+      nodesColLatency: "Estimated latency (ms)",
+      nodesColAction: "",
+      // ---- 樱花节点（整合在「国内 frp 隧道」卡片内）----
+      nodesTitle: "线路节点",
+      nodesHint: "单线节点跨网不通时换三线/多线。控制端口为本机实测，三网为推算。",
+      nodesLoading: "探测中",
+      nodesEmpty: "无数据",
+      nodesRefresh: "刷新",
+      nodesRefreshing: "探测中",
+      nodesSwitch: "切换",
+      nodesSwitchConfirm: "确认切换",
+      nodesCurrent: "当前",
+      nodesRecommended: "推荐",
+      nodesControl: "控制端口",
+      nodesLoad: "负载",
+      nodesUnreachable: "不通",
+      nodesService: "服务入口",
+      nodesServiceOk: "通",
+      nodesServiceBad: "不通",
+      nodesSwitching: "切换中",
+      nodesSwitched: "已切换，frpc 数秒内重连",
+      nodesSwitchFailed: "切换失败",
+      nodesNotConfigured: "未配置樱花隧道",
+      nodesMulti: "三线",
+      nodesUnicom: "联通",
+      nodesTelecom: "电信",
+      nodesMobile: "移动",
+      nodesUnknownCarrier: "未知",
+      nodesProbeJustNow: "刚刚探测",
+      nodesProbePrefix: "探测于",
+      nodesAgeJustNow: "刚刚",
+      nodesAgeMinutes: "分钟前",
+      nodesAgeStale: "已过期",
+      nodesBasis: "基准",
+      nodesCross: "跨网",
+      nodesColNode: "节点",
+      nodesColCarrier: "线路",
+      nodesColControl: "控制",
+      nodesColLoad: "负载",
+      nodesColLatency: "三网推算 (ms)",
+      nodesColAction: "",
     };
     var en = {
       nav: "Public entry",
@@ -362,6 +440,120 @@ window.__ModuleLoader__.load({
         whiteSpace: "nowrap",
         color: "var(--dsw-alias-label-secondary, #8b949e)",
       },
+      // ---- 节点网格 ----
+      // 用 grid 而不是 flex：flex 在窄侧栏里必然换行，这正是用户说的「太丑」。
+      // 列宽与 renderNodes 里的 NODE_GRID 必须一致。
+      nodeGrid: {
+        display: "grid",
+        // 最后一列用固定宽（不是 1fr）：操作列的按钮宽度稳定，不需要弹性。
+        // 第一位 minmax(0,1fr) 吃掉所有剩余空间给节点名 —— 写 1fr 会让
+        // 内容把列撑宽并把按钮顶出边框（2026-11-29 用户截图反馈的溢出现象）。
+        gridTemplateColumns: "minmax(0, 1fr) 42px 50px 44px 38px 38px 38px 46px",
+        alignItems: "center",
+        gap: "6px",
+        padding: "5px 0",
+        fontSize: "11.5px",
+        lineHeight: "1.5",
+        // border-box 必须显式写：否则 padding 会额外撑宽，在窄容器里正好差这一截。
+        boxSizing: "border-box",
+        // 330px = 固定列 296 + gap 42，节点名压到 0 时的极限。
+        // 低于它才让外层横滑 —— 再收就得砍掉用户要看的列，那比横滑更糟。
+        minWidth: "330px",
+        borderBottom: "1px solid var(--dsw-alias-border-l1, #21262d)",
+      },
+      nodeGridHead: {
+        fontSize: "11px",
+        color: "var(--dsw-alias-label-tertiary, #6e7681)",
+        borderBottom: "1px solid var(--dsw-alias-border-l1, #30363d)",
+        paddingBottom: "4px",
+        whiteSpace: "nowrap",
+      },
+      nodeGridCurrent: {
+        background: "var(--dsw-alias-bg-layer-3, rgba(255,255,255,0.05))",
+        borderRadius: "5px",
+      },
+      nodeName: {
+        overflow: "hidden",
+        textOverflow: "ellipsis",
+        whiteSpace: "nowrap",
+        // minWidth:0 是省略号生效的前提：grid 子项默认 min-width:auto 会拒绝收缩。
+        minWidth: "0",
+      },
+      nodeNum: {
+        textAlign: "right",
+        fontVariantNumeric: "tabular-nums",
+        whiteSpace: "nowrap",
+        color: "var(--dsw-alias-label-primary, #c9d1d9)",
+      },
+      nodeLatencyGood: {
+        textAlign: "right",
+        fontVariantNumeric: "tabular-nums",
+        whiteSpace: "nowrap",
+        color: "var(--dsw-alias-state-success-primary, #3fb950)",
+      },
+      nodeLatencyCross: {
+        textAlign: "right",
+        fontVariantNumeric: "tabular-nums",
+        whiteSpace: "nowrap",
+        color: "var(--dsw-alias-label-tertiary, #6e7681)",
+      },
+      nodeLatencyMuted: {
+        textAlign: "right",
+        whiteSpace: "nowrap",
+        color: "var(--dsw-alias-label-tertiary, #6e7681)",
+      },
+      nodeCarrierMulti: {
+        fontSize: "11px",
+        whiteSpace: "nowrap",
+        color: "var(--dsw-alias-state-success-primary, #3fb950)",
+      },
+      nodeCarrierSingle: {
+        fontSize: "11px",
+        whiteSpace: "nowrap",
+        color: "var(--dsw-alias-label-secondary, #8b949e)",
+      },
+      nodeBadgeBest: {
+        display: "inline-block",
+        marginLeft: "5px",
+        padding: "0 5px",
+        fontSize: "10px",
+        lineHeight: "15px",
+        borderRadius: "7px",
+        border: "1px solid var(--dsw-alias-state-success-primary, #3fb950)",
+        color: "var(--dsw-alias-state-success-primary, #3fb950)",
+        verticalAlign: "middle",
+      },
+      nodeBadgeCurrent: {
+        display: "inline-block",
+        padding: "0 7px",
+        fontSize: "10.5px",
+        lineHeight: "16px",
+        borderRadius: "8px",
+        background: "var(--dsw-alias-button-primary-fill, #4d6bfe)",
+        color: "#fff",
+        whiteSpace: "nowrap",
+      },
+      nodeSwitchBtn: {
+        font: "inherit",
+        fontSize: "11px",
+        padding: "2px 8px",
+        borderRadius: "6px",
+        border: "1px solid var(--dsw-alias-border-l1, #30363d)",
+        background: "transparent",
+        color: "inherit",
+        cursor: "pointer",
+        whiteSpace: "nowrap",
+        flexShrink: 0,
+      },
+      nodeStatusBar: {
+        fontSize: "11px",
+        marginTop: "4px",
+        marginBottom: "6px",
+        color: "var(--dsw-alias-label-tertiary, #6e7681)",
+        whiteSpace: "nowrap",
+        overflow: "hidden",
+        textOverflow: "ellipsis",
+      },
       url: {
         fontSize: "11.5px",
         marginTop: "2px",
@@ -477,6 +669,74 @@ window.__ModuleLoader__.load({
             },
             function () {
               return { ok: r.ok, status: r.status, body: null };
+            },
+          );
+        })
+        .catch(function (e) {
+          return { ok: false, status: 0, body: { error: String(e) } };
+        });
+    }
+
+
+    /** 读节点列表（只读缓存，不触发探测）。 */
+    function readNodes() {
+      return fetch("/api/pal-channel/nodes", {
+        headers: { accept: "application/json" },
+        credentials: "same-origin",
+      })
+        .then(function (r) {
+          return r.json().then(
+            function (v) {
+              return { ok: r.ok, status: r.status, body: v };
+            },
+            function () {
+              return { ok: false, status: r.status, body: null };
+            },
+          );
+        })
+        .catch(function (e) {
+          return { ok: false, status: 0, body: { error: String(e) } };
+        });
+    }
+
+    /** 立即重探全部节点（慢，几秒到十几秒）。 */
+    function refreshNodes() {
+      return fetch("/api/pal-channel/nodes/refresh", {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "application/json" },
+        credentials: "same-origin",
+        body: "{}",
+      })
+        .then(function (r) {
+          return r.json().then(
+            function (v) {
+              return { ok: r.ok, status: r.status, body: v };
+            },
+            function () {
+              return { ok: false, status: r.status, body: null };
+            },
+          );
+        })
+        .catch(function (e) {
+          return { ok: false, status: 0, body: { error: String(e) } };
+        });
+    }
+
+    /** 把隧道迁到指定节点（会改 provider 状态）。 */
+    function switchNodes(nodeId) {
+      return fetch("/api/pal-channel/nodes/switch", {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify({ nodeId: nodeId }),
+      })
+        .then(function (r) {
+          return r.json().then(
+            function (v) {
+              return { ok: r.ok, status: r.status, body: v };
+            },
+            function () {
+              return { ok: false, status: r.status, body: null };
             },
           );
         })
@@ -836,7 +1096,38 @@ window.__ModuleLoader__.load({
       // 每条路径各自一个「怎么办」：记录当前展开的是哪一条，不共用一个按钮。
       var expandedState = React.useState("");
       var expanded = expandedState[0];
-      var setExpanded = expandedState[1];
+      var setExpanded = expandedState[1];      // ---- 樱花节点区块 ----
+      // 声明必须放在面板最顶部：下面 readOverview 的 tick（20 秒轮询）里会读它，
+      // 若声明在 tick 之后，var 提升会让 tick 拿到 undefined，
+      // 面板一刷新就抛 "setNodes is not a function"（2026-11-28 实测踩到）。
+      var nodesState = React.useState({ phase: "idle", data: null, error: "" });
+      var nodes = nodesState[0];
+      var setNodes = nodesState[1];
+      var nodeBusyState = React.useState("");
+      var nodeBusy = nodeBusyState[0];
+      var setNodeBusy = nodeBusyState[1];
+      var nodeMsgState = React.useState("");
+      var nodeMsg = nodeMsgState[0];
+      var setNodeMsg = nodeMsgState[1];
+      // 迁移会中断手机连接，两步确认；0 表示没有待确认的节点。
+      var nodeConfirmState = React.useState(0);
+      var nodeConfirm = nodeConfirmState[0];
+      var setNodeConfirm = nodeConfirmState[1];
+      var loadNodes = function () {
+        setNodes(function (prev) {
+          return { phase: prev.data ? prev.phase : "loading", data: prev.data, error: "" };
+        });
+        readNodes().then(function (result) {
+          if (result.ok && result.body && result.body.ok) {
+            setNodes({ phase: "ready", data: result.body, error: "" });
+          } else {
+            var reason =
+              (result.body && (result.body.error || result.body.code)) || "HTTP " + result.status;
+            setNodes({ phase: "failed", data: null, error: String(reason).slice(0, 160) });
+          }
+        });
+      };
+
       // 自定义 HTTPS 入口的输入框与保存态（用它代替 Sakura 的用户）。
       var customInputState = React.useState("");
       var customInput = customInputState[0];
@@ -859,6 +1150,14 @@ window.__ModuleLoader__.load({
         var tick = function () {
           readOverview().then(function (data) {
             if (alive) setStatus({ phase: data ? "ok" : "unavailable", data: data });
+          });
+          // 节点数据跟通道总览同频刷新：两边分头轮询会出现
+          // 「通道说已迁到新节点、节点列表还标着旧节点」的矛盾画面。
+          readNodes().then(function (result) {
+            if (!alive) return;
+            if (result.ok && result.body && result.body.ok) {
+              setNodes({ phase: "ready", data: result.body, error: "" });
+            }
           });
         };
         tick();
@@ -971,6 +1270,51 @@ window.__ModuleLoader__.load({
         });
       };
 
+
+
+
+      var onRefreshNodes = function () {
+        if (nodeBusy !== "") return;
+        setNodeBusy("probe");
+        setNodeMsg("");
+        refreshNodes().then(function (result) {
+          setNodeBusy("");
+          if (result.ok && result.body && result.body.ok) {
+            setNodes({ phase: "ready", data: result.body, error: "" });
+          } else {
+            var reason =
+              (result.body && (result.body.error || result.body.code)) || "HTTP " + result.status;
+            setNodeMsg(t("nodesSwitchFailed") + "：" + String(reason).slice(0, 160));
+          }
+        });
+      };
+
+      var onSwitchNode = function (nodeId) {
+        if (nodeBusy !== "") return;
+        // 迁移会中断手机连接，必须二次确认 —— 和插件里其它写操作保持一致。
+        if (nodeConfirm !== nodeId) {
+          setNodeConfirm(nodeId);
+          return;
+        }
+        setNodeConfirm(0);
+        setNodeBusy("switch");
+        setNodeMsg("");
+        switchNodes(nodeId).then(function (result) {
+          setNodeBusy("");
+          if (result.ok && result.body && result.body.ok) {
+            setNodeMsg((result.body.note && String(result.body.note)) || t("nodesSwitched"));
+            // 迁移后立即重读：当前节点标记要跟着变，否则用户以为没切成功。
+            loadNodes();
+          } else {
+            var reason =
+              (result.body && (result.body.error || result.body.code)) || "HTTP " + result.status;
+            setNodeMsg(t("nodesSwitchFailed") + "：" + String(reason).slice(0, 160));
+          }
+        });
+      };
+
+
+
       var rows = [];
       // 「怎么办」与「配置说明」共用同一套步骤渲染，避免两处排版分叉。
       var renderSteps = function (block) {
@@ -986,6 +1330,219 @@ window.__ModuleLoader__.load({
         });
         return children;
       };
+
+      /**
+       * 渲染节点区块。独立函数而非内联，是因为它要读多个状态
+       * （nodes / nodeBusy / nodeMsg / nodeConfirm），内联会让 items 那一段难以阅读。
+       */
+      /**
+       * 数据年龄。用户必须能判断「这个延迟还作不作数」，
+       * 所以探测时间要显眼，过期(>10分钟)要标出来。
+       */
+      var nodeAgeText = function (at) {
+        if (!at) return "";
+        var minutes = Math.floor((Date.now() - at) / 60000);
+        if (minutes < 1) return t("nodesAgeJustNow");
+        if (minutes > 10) return t("nodesAgeStale") + " " + minutes + t("nodesAgeMinutes");
+        return minutes + t("nodesAgeMinutes");
+      };
+
+      // 固定列宽，保证每条不换行。列顺序与表头一一对应。
+      var NODE_GRID = "132px 46px 54px 46px 62px 62px 62px 1fr";
+
+      var renderNodes = function () {
+        var children = [
+          React.createElement("div", { key: "n-title", style: S.helpTitle }, t("nodesTitle")),
+          React.createElement("div", { key: "n-hint", style: S.helpStep }, t("nodesHint")),
+        ];
+
+        var data = nodes.data;
+        var anchors = data && data.anchors;
+
+        // ---- 状态条：探测时间 + 基准值 ----
+        var statusParts = [];
+        if (data && data.at) {
+          // 秒级新鲜度直接写「刚刚」，超过一分钟才带数字，读起来更短。
+          var age = Math.floor((Date.now() - data.at) / 60000);
+          statusParts.push(
+            age < 1 ? t("nodesProbeJustNow") : t("nodesProbePrefix") + " " + age + t("nodesAgeMinutes"),
+          );
+        }
+        if (anchors) {
+          var basis = [t("nodesTelecom"), t("nodesUnicom"), t("nodesMobile")]
+            .map(function (label, index) {
+              var key = ["telecom", "unicom", "mobile"][index];
+              var value = anchors[key];
+              return label + " " + (value === null || value === undefined ? "—" : value + "ms");
+            })
+            .join(" / ");
+          statusParts.push(t("nodesBasis") + " " + basis);
+        }
+        if (data && data.service) {
+          var service = data.service;
+          statusParts.push(
+            t("nodesService") + " " + (service.ok ? service.latency + "ms" : t("nodesServiceBad")),
+          );
+        }
+        if (statusParts.length > 0) {
+          children.push(
+            React.createElement(
+              "div",
+              { key: "n-status", style: S.nodeStatusBar },
+              statusParts.join("  ·  "),
+            ),
+          );
+        }
+
+        if (nodes.phase === "loading" && !data) {
+          children.push(React.createElement("div", { key: "n-load", style: S.meta }, t("nodesLoading")));
+        } else if (nodes.phase === "failed") {
+          children.push(React.createElement("div", { key: "n-fail", style: S.meta }, nodes.error));
+        } else if (data && data.configured === false) {
+          children.push(React.createElement("div", { key: "n-none", style: S.meta }, t("nodesNotConfigured")));
+        } else if (data && data.nodes && data.nodes.length > 0) {
+          var currentId = data.current && typeof data.current.nodeId === "number" ? data.current.nodeId : null;
+          var recommendedId = data.recommended && typeof data.recommended.id === "number" ? data.recommended.id : null;
+
+          // ---- 表头 ----
+          children.push(
+            React.createElement(
+              "div",
+              { key: "n-head", style: Object.assign({}, S.nodeGrid, S.nodeGridHead) },
+              React.createElement("span", null, t("nodesColNode")),
+              React.createElement("span", null, t("nodesColCarrier")),
+              React.createElement("span", { style: { textAlign: "right" } }, t("nodesColControl")),
+              React.createElement("span", { style: { textAlign: "right" } }, t("nodesColLoad")),
+              // 三家各占一列并各自标名：跨列写一个「三网推算」会让用户对不上号。
+              React.createElement("span", { style: { textAlign: "right" } }, t("nodesTelecom")),
+              React.createElement("span", { style: { textAlign: "right" } }, t("nodesUnicom")),
+              React.createElement("span", { style: { textAlign: "right" } }, t("nodesMobile")),
+              React.createElement("span", null, ""),
+            ),
+          );
+
+          data.nodes.forEach(function (node) {
+            var isCurrent = currentId !== null && node.id === currentId;
+            var isRecommended = recommendedId !== null && node.id === recommendedId;
+            var carrierLabel =
+              node.operator === "multi"
+                ? t("nodesMulti")
+                : node.operator === "unicom"
+                  ? t("nodesUnicom")
+                  : node.operator === "telecom"
+                    ? t("nodesTelecom")
+                    : node.operator === "mobile"
+                      ? t("nodesMobile")
+                      : t("nodesUnknownCarrier");
+
+            // 三网单元格：值 + 跨网标记(*)。同网绿色，跨网灰色。
+            var latencyCell = function (label, value, confidence) {
+              if (value === null || value === undefined) {
+                return React.createElement("span", { key: label, style: S.nodeLatencyMuted }, "—");
+              }
+              var cross = confidence === "poor";
+              return React.createElement(
+                "span",
+                {
+                  key: label,
+                  style: cross ? S.nodeLatencyCross : S.nodeLatencyGood,
+                  title: label + (cross ? " " + t("nodesCross") : ""),
+                },
+                value + (cross ? "*" : ""),
+              );
+            };
+
+            // 操作列：当前节点显示标记，其余显示切换按钮。
+            var action = isCurrent
+              ? React.createElement("span", { key: "cur", style: S.nodeBadgeCurrent }, t("nodesCurrent"))
+              : node.ok
+                ? React.createElement(
+                    "button",
+                    {
+                      key: "switch",
+                      type: "button",
+                      style: S.nodeSwitchBtn,
+                      disabled: nodeBusy !== "",
+                      onClick: function () {
+                        onSwitchNode(node.id);
+                      },
+                    },
+                    nodeConfirm === node.id ? t("nodesSwitchConfirm") : t("nodesSwitch"),
+                  )
+                : null;
+
+            children.push(
+              React.createElement(
+                "div",
+                {
+                  key: "n-row-" + node.id,
+                  style: Object.assign({}, S.nodeGrid, isCurrent ? S.nodeGridCurrent : null),
+                },
+                React.createElement(
+                  "span",
+                  { style: S.nodeName, title: node.name },
+                  node.name,
+                  isRecommended && !isCurrent
+                    ? React.createElement("span", { style: S.nodeBadgeBest }, t("nodesRecommended"))
+                    : null,
+                ),
+                React.createElement(
+                  "span",
+                  { style: node.operator === "multi" ? S.nodeCarrierMulti : S.nodeCarrierSingle },
+                  carrierLabel,
+                ),
+                React.createElement(
+                  "span",
+                  { style: node.control === null ? Object.assign({}, S.nodeNum, S.nodeLatencyCross) : S.nodeNum },
+                  node.control === null ? t("nodesUnreachable") : node.control + "ms",
+                ),
+                React.createElement(
+                  "span",
+                  { style: S.nodeNum },
+                  node.load === null || node.load === undefined ? "—" : node.load + "%",
+                ),
+                latencyCell(t("nodesTelecom"), node.estimated && node.estimated.telecom, node.estimated && node.estimated.confidence.telecom),
+                latencyCell(t("nodesUnicom"), node.estimated && node.estimated.unicom, node.estimated && node.estimated.confidence.unicom),
+                latencyCell(t("nodesMobile"), node.estimated && node.estimated.mobile, node.estimated && node.estimated.confidence.mobile),
+                React.createElement("span", { style: { textAlign: "right" } }, action),
+              ),
+            );
+          });
+        } else {
+          children.push(React.createElement("div", { key: "n-empty", style: S.meta }, t("nodesEmpty")));
+        }
+
+        var footer = [
+          React.createElement(
+            "button",
+            {
+              key: "n-refresh",
+              type: "button",
+              style: Object.assign({}, S.btn, { marginTop: "8px" }),
+              disabled: nodeBusy !== "",
+              onClick: onRefreshNodes,
+            },
+            nodeBusy === "probe" ? t("nodesRefreshing") : t("nodesRefresh"),
+          ),
+        ];
+        if (nodeMsg) {
+          footer.push(React.createElement("div", { key: "n-msg", style: S.meta }, nodeMsg));
+        }
+        children.push(React.createElement("div", { key: "n-foot" }, footer));
+
+        return React.createElement(
+          "div",
+          { key: "nodes", style: Object.assign({}, S.helpBox, { marginTop: "8px" }) },
+          // 内容区独立横滑：容器再窄也不会把「切换」按钮顶出边框。
+          // 竖滑交给外层已有的滚动容器，这里只管横向。
+          React.createElement(
+            "div",
+            { key: "scroll", style: { overflowX: "auto", overflowY: "hidden", paddingBottom: "2px" } },
+            children,
+          ),
+        );
+      };
+
       if (status.phase === "loading") {
         rows.push(
           React.createElement("div", { key: "loading", style: S.meta }, t("channelsLoading")),
@@ -1036,6 +1593,13 @@ window.__ModuleLoader__.load({
           }
           if (ch.detail) {
             items.push(React.createElement("div", { key: "detail", style: S.url }, ch.detail));
+          }
+
+          // ---- 线路节点（仅国内 frp 隧道有「节点」这个概念）----
+          // 为什么放在卡片正文里而不是另开一页：用户要回答的是
+          // 「这条通道现在走哪个节点、能不能换个更好的」，它属于这条通道的属性。
+          if (ch.id === "domestic") {
+            items.push(renderNodes());
           }
           // 每条路径各自一个「怎么办」按钮：哪条出问题就点哪条，不搞全局面板一个。
           if (ch.help) {

@@ -201,12 +201,42 @@ export function clientIpsFrom(headers = {}) {
   return out;
 }
 
+/**
+ * 解析「怎么调用 tailscale」。
+ *
+ * 【为什么需要这一层（2026-11-26 NAS 移植）】
+ * 原实现只认一个可执行文件路径。这在桌面端够用，但 NAS 上有两种拿不到它的情形：
+ *
+ *   1. tailscale 跑在 **Docker 容器里**（本机 NAS 就是这样：host 网络、
+ *      宿主机没有 /usr/bin/tailscale，只能 `docker exec tailscale tailscale …`）
+ *   2. 二进制在非标准路径，用户不想为此改配置
+ *
+ * 所以配置支持三种写法，按优先级：
+ *   `tailscaleBin`   —— 显式可执行文件路径（原语义不变，优先级最高）
+ *   `tailscaleExec`  —— 完整命令前缀数组，如 ['docker','exec','tailscale','tailscale']
+ *                       或 ['sudo','-n','/usr/local/bin/tailscale']
+ *   缺省              —— 按平台猜（Windows 官方安装路径 / PATH 里的 tailscale）
+ *
+ * @returns {{cmd:string, prefix:string[]}}
+ */
+export function resolveTailscaleInvocation(config = {}) {
+  if (typeof config.tailscaleBin === 'string' && config.tailscaleBin.trim()) {
+    return { cmd: config.tailscaleBin.trim(), prefix: [] };
+  }
+  if (Array.isArray(config.tailscaleExec) && config.tailscaleExec.length > 0) {
+    const parts = config.tailscaleExec.map((v) => String(v));
+    return { cmd: parts[0], prefix: parts.slice(1) };
+  }
+  if (process.platform === 'win32') {
+    return { cmd: 'C:\\Program Files\\Tailscale\\tailscale.exe', prefix: [] };
+  }
+  return { cmd: 'tailscale', prefix: [] };
+}
+
 export function apply(ctx, config = {}) {
   const enabled = config.autopairEnabled !== false;   // 默认开启
   const allowLogins = Array.isArray(config.allowLogins) ? config.allowLogins : [];
-  const binary = config.tailscaleBin || (process.platform === 'win32'
-    ? 'C:\\Program Files\\Tailscale\\tailscale.exe'
-    : 'tailscale');
+  const invocation = resolveTailscaleInvocation(config);
   const logger = ctx.logger?.(name) || console;
 
   let cached = {at: 0, status: null};
@@ -223,7 +253,8 @@ export function apply(ctx, config = {}) {
     const now = Date.now();
     if (cached.status && now - cached.at < 5_000) return Promise.resolve(cached.status);
     return new Promise(resolve => {
-      execFile(binary, ['status', '--json'], {windowsHide: true, timeout: 4000, maxBuffer: 1048576},
+      execFile(invocation.cmd, [...invocation.prefix, 'status', '--json'],
+        {windowsHide: true, timeout: 8000, maxBuffer: 1048576},
         (error, stdout) => {
           if (error || !stdout) return resolve(null);
           try {

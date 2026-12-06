@@ -26,7 +26,9 @@
  * @module dsh-pal-channel
  */
 import fs from 'node:fs/promises';
+import path from 'node:path';
 import { backupEncrypted } from '../../remote-access/windows.mjs';
+import { dataDir } from '../../remote-access/paths.mjs';
 import { isDesktopDirectRequest, isLocalStatusRequest } from './fence.js';
 import { preflightDomesticOrigin } from './preflight.js';
 import { reconcileTunnel } from './tunnel.js';
@@ -38,6 +40,7 @@ import {
 } from './overview.js';
 import { setDirect } from './direct-service.js';
 import { readCustomOrigin, setCustomOrigin } from './custom-origin-service.js';
+import { nodeSummary, refreshNodes, switchNode } from './node-service.js';
 import { checkUpdate, localVersion } from './update.js';
 import { applyUpdate } from './update-service.js';
 
@@ -72,6 +75,18 @@ export const DIRECT_PATH = '/api/pal-channel/direct';
 export const CUSTOM_ORIGIN_PATH = '/api/pal-channel/custom-origin';
 /** 插件更新检查（只读，不下载不覆盖）。 */
 export const UPDATE_PATH = '/api/pal-channel/update';
+/**
+ * 樱花节点：列表 / 立即探测 / 切换。
+ *
+ * 为什么要独立三条路径而不是塞进 overview：
+ * - 列表与探测是**只读且慢**（要连 20 多个节点），塞进 overview 会让
+ *   面板每次 20 秒轮询都卡住十几秒；
+ * - 切换是**写操作**，必须单独过 `isDesktopDirectRequest` 围栏，
+ *   不能和只读接口混在一个 handler 里，否则围栏容易漏。
+ */
+export const NODES_PATH = '/api/pal-channel/nodes';
+export const NODES_REFRESH_PATH = '/api/pal-channel/nodes/refresh';
+export const NODES_SWITCH_PATH = '/api/pal-channel/nodes/switch';
 /** 应用更新（写）：git pull --ff-only。与检查分开，避免"打开面板就在改东西"。 */
 export const UPDATE_APPLY_PATH = '/api/pal-channel/update/apply';
 
@@ -203,21 +218,55 @@ function applyUnsafe(ctx, config = {}) {
   };
 
   /**
+   * remote-access 的 `config.json` 路径。
+   * 目录解析交给 `remote-access/paths.mjs`（唯一真相）：Windows 仍是
+   * `%LOCALAPPDATA%\DSHPal\remote-access`，Linux 是 `$XDG_DATA_HOME/DSHPal/remote-access`。
+   * 拿不到目录（Windows 缺 LOCALAPPDATA）时返回空串，调用方一律按「未配置」处理。
+   */
+  const remoteAccessConfigFile = () => {
+    try {
+      return path.join(dataDir(), 'config.json');
+    } catch {
+      return '';
+    }
+  };
+
+  /**
    * 国内入口地址来自 remote-access 的 config.json（publicOrigin），
    * 那是同一条功能的既有配置源 —— 不另存一份，避免两处不一致。
    */
   const domesticOriginOf = async () => {
-    const directory = process.env.LOCALAPPDATA
-      ? `${process.env.LOCALAPPDATA}\\DSHPal\\remote-access`
-      : '';
-    if (directory === '') return '';
+    const file = remoteAccessConfigFile();
+    if (file === '') return '';
     try {
-      const raw = await fs.readFile(`${directory}\\config.json`, 'utf8');
+      const raw = await fs.readFile(file, 'utf8');
       const parsed = JSON.parse(raw);
       return typeof parsed?.publicOrigin === 'string' ? parsed.publicOrigin : '';
     } catch {
       // 没配 remote-access 时就是空：国内通道显示为不可用，而不是猜一个地址。
       return '';
+    }
+  };
+
+  /**
+   * 读取隧道 ID（`tunnelId`）。
+   *
+   * 为什么和 domesticOriginOf 共用一个文件却单独一个函数：
+   * 节点切换要的是「哪条隧道」，而通道显示要的是「对外地址」。
+   * 两者都可能各自缺失，分开读才能给出准确的错误（是没配隧道，
+   * 还是配了隧道但没写地址），不会互相连累。
+   */
+  const tunnelIdOf = async () => {
+    const file = remoteAccessConfigFile();
+    if (file === '') return undefined;
+    try {
+      const raw = await fs.readFile(file, 'utf8');
+      const parsed = JSON.parse(raw);
+      // provider 不是 sakura 时没有「节点」这个概念，一律当作未配置。
+      if (parsed?.provider !== 'sakura') return undefined;
+      return Number.isSafeInteger(parsed?.tunnelId) ? parsed.tunnelId : undefined;
+    } catch {
+      return undefined;
     }
   };
 
@@ -424,6 +473,111 @@ function applyUnsafe(ctx, config = {}) {
         return json(200, { ok: true, ...overview, pluginVersion: await localVersion(), tunnelError });
       } catch (error) {
         return json(500, { ok: false, code: 'overview-failed', error: messageOf(error) });
+      }
+    },
+  }));
+
+  // ---- 樱花节点（读 + 探测 + 切换）--------------------------------------------
+  /**
+   * 节点列表（只读、读缓存）。
+   *
+   * 为什么这里不触发真探测：面板每 20 秒轮询一次，若每次都真连 26 个节点，
+   * 界面会一直转圈、节点侧也会被无谓地扫。探测由三条途径驱动：
+   * ① 探测器首次创建时自动探一轮；② 每 5 分钟定时刷新；③ 用户点「刷新测试」。
+   */
+  disposers.push(ctx.connection.fetch.register({
+    path: NODES_PATH,
+    methods: ['GET'],
+    requestBody: 'buffered',
+    fetch: async (request) => {
+      if (!isLocalStatusRequest(headersObject(request))) {
+        return json(403, { ok: false, code: 'local-only', error: '节点列表只对本机桌面开放' });
+      }
+      const tunnelId = await tunnelIdOf();
+      if (tunnelId === undefined) {
+        // 没配樱花隧道（或是 external provider）时，界面显示「未启用」而不是报错。
+        return json(200, { ok: true, configured: false, nodes: [], recommended: null });
+      }
+      try {
+        const summary = nodeSummary({ tunnelId, serviceOrigin: await domesticOriginOf() });
+        return json(200, { ok: true, configured: true, tunnelId, ...summary });
+      } catch (error) {
+        return json(500, { ok: false, code: 'nodes-failed', error: messageOf(error) });
+      }
+    },
+  }));
+
+  /**
+   * 立即重探（写语义但无副作用：只连节点端口，不改任何配置）。
+   * 仍然过本机围栏 —— 远程设备没必要有能力驱动这台电脑去扫节点。
+   */
+  disposers.push(ctx.connection.fetch.register({
+    path: NODES_REFRESH_PATH,
+    methods: ['POST'],
+    requestBody: 'buffered',
+    fetch: async (request) => {
+      if (!isDesktopDirectRequest(headersObject(request))) {
+        return json(403, { ok: false, code: 'desktop-only', error: '节点探测只允许在本机桌面触发' });
+      }
+      const tunnelId = await tunnelIdOf();
+      if (tunnelId === undefined) {
+        return json(400, { ok: false, code: 'no-tunnel', error: '未配置樱花隧道' });
+      }
+      try {
+        const summary = await refreshNodes({ tunnelId, serviceOrigin: await domesticOriginOf() });
+        return json(200, { ok: true, configured: true, tunnelId, ...summary });
+      } catch (error) {
+        return json(500, { ok: false, code: 'probe-failed', error: messageOf(error) });
+      }
+    },
+  }));
+
+  /**
+   * 切换到指定节点（**真正会改 provider 状态**）。
+   *
+   * 三层保护，缺一不可：
+   * 1. `isDesktopDirectRequest` —— 只有本机桌面能改；
+   * 2. `isJsonRequest` —— 挡跨站表单（<form> 发不了 application/json）；
+   * 3. 服务端再次校验隧道归属（node-service 里的 validateSwitch），
+   *    不信任前端传来的任何 ID。
+   */
+  disposers.push(ctx.connection.fetch.register({
+    path: NODES_SWITCH_PATH,
+    methods: ['POST'],
+    requestBody: 'buffered',
+    fetch: async (request) => {
+      if (!isDesktopDirectRequest(headersObject(request))) {
+        return json(403, { ok: false, code: 'desktop-only', error: '节点切换只允许在本机桌面操作' });
+      }
+      if (!isJsonRequest(request)) {
+        return json(415, { ok: false, code: 'bad-content-type', error: 'content-type 必须是 application/json' });
+      }
+      const body = await readJsonBody(request);
+      if (body === undefined) {
+        return json(400, { ok: false, code: 'bad-body', error: '请求体必须是不超过 4KB 的 JSON 对象' });
+      }
+      const nodeId = Number(body?.nodeId);
+      if (!Number.isSafeInteger(nodeId) || nodeId < 1) {
+        return json(400, { ok: false, code: 'bad-node', error: 'nodeId 必须是正整数' });
+      }
+      const tunnelId = await tunnelIdOf();
+      if (tunnelId === undefined) {
+        return json(400, { ok: false, code: 'no-tunnel', error: '未配置樱花隧道' });
+      }
+      try {
+        const result = await switchNode({ tunnelId, nodeId, serviceOrigin: await domesticOriginOf() });
+        if (result.ok !== true) {
+          // 409 而不是 400：请求本身合法，是业务状态不允许（已是该节点等）。
+          return json(409, { ok: false, code: 'switch-refused', error: result.reason });
+        }
+        return json(200, {
+          ok: true,
+          node: result.node,
+          // 明确告诉用户下一步要做什么，避免「切了但手机还是不通」的困惑。
+          note: '已迁移。frpc 会在几秒内重连到新节点，期间手机端会断一下；重连后请用手机重扫一次二维码。',
+        });
+      } catch (error) {
+        return json(500, { ok: false, code: 'switch-failed', error: messageOf(error) });
       }
     },
   }));

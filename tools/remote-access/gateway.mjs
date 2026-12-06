@@ -80,7 +80,7 @@ function pathname(value){
   }catch{return null;}
 }
 /** A streaming boundary for an authenticated DSH remote plugin, never a general local proxy. */
-export function createGateway({publicOrigin,getTargetPort,getDirectEntries,getTunnelState,performanceMonitor}){
+export function createGateway({publicOrigin,getTargetPort,getDirectEntries,getTunnelState,performanceMonitor,getLocalPanel,getControlService}){
   const allowedOrigin=origin(publicOrigin),publicUrl=new URL(allowedOrigin);
   /**
    * 当前有效的直连 authority（`host[:port]`，IPv6 带方括号）→ 它自己的 scheme。
@@ -233,7 +233,56 @@ export function createGateway({publicOrigin,getTargetPort,getDirectEntries,getTu
       if(!Object.hasOwn(traffic,trafficKey)&&Object.keys(traffic).length>=32)trafficKey='other';
       const meter=traffic[trafficKey]??(traffic[trafficKey]={requests:0,responseBytes:0,requestBytes:0});
       meter.requests++;req.on('data',chunk=>meter.requestBytes+=chunk.length);
+      /**
+       * 本机节点面板：必须排在 allowed() 之前。
+       *
+       * 为什么不能放后面：allowed() 会拒绝一切 Host 既不是 publicOrigin、
+       * 也不属于直连 authority 的请求。面板的 Host 是 `127.0.0.1:端口`，
+       * 对隧道入站来说它本来就应该被 403 —— 但如果先走 allowed()，
+       * 面板自己（同样以 127.0.0.1 访问）也会被拦掉。
+       *
+       * 安全性由面板自己负责：local-panel.mjs 里同样的 Host 校验会把
+       * 「隧道转发进来的 127.0.0.1 源地址 + 公网 Host」挡在门外。
+       * 换句话说，allowed() 挡的是「从公开入口乱进来的人」，
+       * 面板挡的是「从本机端口伪装成本机的人」，两者的判据互补而非重叠。
+       *
+       * claims() 是同步的，所以这里可以当场决定是否接管；真正的异步
+       * 处理交给 void 掉的 Promise，不阻塞主转发路径。
+       */
+      const requestPath=pathname(req.url);
+      const panel=typeof getLocalPanel==='function'?getLocalPanel():null;
+      if(panel&&panel.claims(requestPath)){
+        // 面板不进统计的 active/completed：它不是 DSH 业务请求，
+        // 混进 traffic 会让用户以为隧道在承载业务流量。
+        statistics.requests--;
+        meter.requests--;
+        void panel.handle(req,res,requestPath).catch(()=>{
+          if(!res.headersSent)res.writeHead(500,{'cache-control':'no-store'});
+          if(!res.writableEnded)res.end('Panel error');
+        });
+        return;
+      }
       if(!allowed(req)){res.writeHead(403,{'cache-control':'no-store'});res.end('Forbidden');return;}
+      /**
+       * 远程重启控制面（/pal-control/*）。
+       *
+       * 位置很关键：**必须排在 allowed() 之后、target() 之前**。
+       *   - 排 allowed() 之后：Host 白名单照样生效。网关挡的是「从公开入口乱进来的人」，
+       *     而 frp 会原样透传客户端自带的 Host，先做白名单才不会给伪造 Host 开后门。
+       *   - 排 target() 之前：这条通道的**存在意义就是 DSH 已经死了**。
+       *     一旦走到下面的 localPort 判断，DSH 不在就直接 503，
+       *     用户在最需要重启的时候反而拿不到重启 —— 那等于没做这个功能。
+       * 鉴权由 restart-service 自己负责（Cookie 过 DSH 鉴权 + 限流），这里不重复。
+       */
+      const control=typeof getControlService==='function'?getControlService():null;
+      if(control&&control.claims(requestPath)){
+        statistics.requests--;meter.requests--;
+        void control.handle(req,res,requestPath).catch(()=>{
+          if(!res.headersSent)res.writeHead(500,{'cache-control':'no-store'});
+          if(!res.writableEnded)res.end('Control error');
+        });
+        return;
+      }
       const localPort=target();
       if(!localPort){
         if(canRecoverLanding(req.method,req.url)){const page=unavailableLanding();res.writeHead(503,page.headers);res.end(page.body);}
@@ -322,6 +371,9 @@ export function createGateway({publicOrigin,getTargetPort,getDirectEntries,getTu
                 // 与「本机配置问题」—— 用户明确要求：查实是隧道波动就报告，
                 // 不要让他去查自己的电脑。
                 value.channels=channelCandidates();
+                // 远程重启的当前阶段：App 打开「重启电脑端」面板时先看一眼，
+                // 免得用户以为没反应又点一次（限流会拒绝第二次，体验更差）。
+                value.control=control?.snapshot?.()??{available:false};
                 body=JSON.stringify(value);
               }
             }catch{}
@@ -489,7 +541,7 @@ export function createGateway({publicOrigin,getTargetPort,getDirectEntries,getTu
         listener.server.close(done);listener.server.closeAllConnections?.();
       }));
       directListeners.clear();directState.length=0;
-      Promise.all(pending).then(()=>{agent.destroy();server.close(resolve);});
+      Promise.all(pending).then(()=>{agent.destroy();server.close(resolve);server.closeAllConnections?.();});
     }),
   };
 }

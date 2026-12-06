@@ -7,6 +7,7 @@ import {spawn} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {createInterface} from 'node:readline';
 import {randomUUID} from 'node:crypto';
+import {createLinuxMonitor} from './performance-linux.mjs';
 
 /** Hidden launcher + memory-only named pipe, not a console or an on-disk metrics log. */
 function windowsWorker() {
@@ -44,7 +45,10 @@ export function cpuUsage(previous,next) {
  return total>0&&idle>=0 ? Math.max(0,Math.min(100,100*(1-idle/total))) : null;
 }
 /** One bounded sampler per gateway, only while an authenticated viewer polls. */
-export function createPerformanceMonitor({platform=process.platform,startWorker,now=()=>performance.now()}={}) {
+export function createPerformanceMonitor({platform=process.platform,startWorker,now=()=>performance.now(),linuxMonitor}={}) {
+ // Non-Windows hosts never spawn the PowerShell sampler: they get the /proc collector instead.
+ // The dispatch sits above every Windows declaration so that path stays byte-identical.
+ if(platform!=='win32')return (linuxMonitor??createLinuxMonitor)({now});
  let worker,lines,latest,lastPoll=0,lastStart=-Infinity,previous,watchdog;
  const history=[],instance=randomUUID(),rates=new Map();
  function stop(){lines?.close();lines=null;worker?.kill();worker=null;clearInterval(watchdog);watchdog=null;previous=null;}

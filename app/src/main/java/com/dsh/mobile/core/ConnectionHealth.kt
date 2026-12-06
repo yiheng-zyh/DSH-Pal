@@ -6,7 +6,14 @@ import java.io.IOException
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 
-data class Reachability(val status: Int? = null, val elapsedMs: Long = 0, val error: String? = null, val segments: ProbeSegments? = null) {
+data class Reachability(
+    val status: Int? = null,
+    val elapsedMs: Long = 0,
+    val error: String? = null,
+    val segments: ProbeSegments? = null,
+    /** DOM 里有没有东西。null = 本次没测到（老脚本或探针超时），调用方不得据此刷新。 */
+    val mount: MountState? = null,
+) {
     val reachable: Boolean get() = status != null && status < 500 && status != 429
     val measured: Boolean get() = status != null || error !in setOf(null,"context-changed","browser-not-ready","probe-unavailable")
 }
