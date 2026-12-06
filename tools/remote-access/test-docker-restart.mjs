@@ -78,10 +78,10 @@ async function fakeDocker({running = true} = {}) {
 /** 假 DSH：只回一个需要鉴权的 RPC，用来放行重启请求。 */
 async function fakeDsh() {
   const server = http.createServer((req, res) => {
-    if (req.method === 'POST' && req.url === '/api/session/list') {
+    if (req.method === 'POST' && req.url === '/remote/api/session/list') {
       req.resume();
       req.on('end', () => {
-        const ok = String(req.headers.cookie || '').includes('good');
+        const ok = String(req.headers.cookie || '').includes('dsh_pair=good');
         const body = JSON.stringify(ok ? {result: {ok: true, value: {items: []}}} : {ok: false});
         res.writeHead(ok ? 200 : 401, {'content-type': 'application/json', 'content-length': Buffer.byteLength(body)});
         res.end(body);
@@ -202,7 +202,7 @@ test('容器模式端到端：停容器 → 启容器 → 探到端口 → done'
   await once(control, 'listening');
   try {
     const port = control.address().port;
-    const accepted = await call(port, {method: 'POST', path: '/pal-control/restart', headers: {cookie: 'pal=good'}});
+    const accepted = await call(port, {method: 'POST', path: '/pal-control/restart', headers: {cookie: 'dsh_pair=good'}});
     assert.equal(accepted.status, 202);
     const {runId} = JSON.parse(accepted.body);
     const events = await waitEvents(port, runId);

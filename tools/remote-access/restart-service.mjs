@@ -1,4 +1,6 @@
 import fs from 'node:fs/promises';
+import fsSync from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import {randomBytes} from 'node:crypto';
@@ -52,6 +54,21 @@ export function splitCommandLine(value){
 }
 
 /**
+ * 找插件自带的重启助手脚本（`dsh-restart-button` 的 restart-desktop.ps1）。
+ * 用户机器上装了哪个 profile 不确定，所以按 profile 目录逐个找。
+ */
+export function findPluginHelper({home=os.homedir(), exists=fsSync.existsSync}={}){
+  const profiles=path.join(home,'.dsh','profiles');
+  let names=[];
+  try{names=fsSync.readdirSync(profiles);}catch{return null;}
+  for(const name of names){
+    const candidate=path.join(profiles,name,'node_modules','dsh-restart-button','lib','restart-desktop.ps1');
+    if(exists(candidate))return candidate;
+  }
+  return null;
+}
+
+/**
  * 判断一个进程是否属于 DSH 桌面端。
  *
  * 真机取证（2026-12-06，本机实测）暴露出两个坑，所以判据收得很紧：
@@ -85,10 +102,215 @@ export function isChildProcess(entry){
  * 只认根进程：非 Electron 子进程、且 exe 存在的那些。优先挑名字像 Harness 的，
  * 再退回第一个根进程。一个根都挑不出来时返回 null（宁可报错，也不拿子进程的参数乱启动）。
  */
+/**
+ * 挑「重启时该用哪个 exe、带什么参数」。
+ *
+ * 只从根进程取**参数**（子进程的 `--type=renderer` 喂给主进程会启动出畸形实例）；
+ * 但如果一个根都挑不出来（进程正在退出、或枚举刚好抓到半截），**仍然要能拿到 exe** ——
+ * 2026-12-06 真机就是这样翻车的：杀掉了 5 个进程，却因为 `pickLaunchTarget` 返回 null
+ * 而报「找不到可执行文件」，把用户的 DSH 停在关闭状态。
+ * 兜底策略：任何一条记录里带 exe 就用它，参数留空（Electron 会用上次的 profile 自恢复）。
+ */
 export function pickLaunchTarget(processes){
-  const roots=(processes||[]).filter(entry=>entry&&entry.exe&&!isChildProcess(entry));
-  if(!roots.length)return null;
-  return roots.find(entry=>/harness/i.test(String(entry.name||'')))??roots[0];
+  const list=(processes||[]).filter(entry=>entry&&entry.exe);
+  if(!list.length)return null;
+  const roots=list.filter(entry=>!isChildProcess(entry));
+  const preferred=roots.find(entry=>/harness/i.test(String(entry.name||'')))??roots[0];
+  if(preferred)return preferred;
+  const fallback=list[0];
+  return {...fallback, args:[], command:''};
+}
+
+/** 根进程判定（不是 Electron 子进程的那些）。 */
+export function rootish(entry){
+  return Boolean(entry?.exe)&&!isChildProcess(entry);
+}
+
+/**
+ * 决策：这次重启走「插件助手（优雅）」还是「硬杀兜底」？
+ *
+ * 抽成纯函数是为了能在真机上**只读地**验证决策，不用真重启一次。
+ */
+export function resolveRestartPlan({processes,helperPath,owner}){
+  if(!helperPath)return {mode:'process',reason:'no-helper',count:(processes||[]).length};
+  // 1) 首选：按「谁在监听 DSH 端口」反查（Host = 端口占用者，壳子 = 它的父进程）。
+  //    2026-12-06 真机教训：网关里的 `Get-CimInstance` 只回 8 条、且 CommandLine/exe
+  //    都是空的，靠"枚举 + 命令行匹配"根本认不出 Host，于是每次都退回硬杀 → 崩溃弹窗。
+  //    端口反查只依赖 TCP 表，不依赖命令行能不能读出来。
+  if(owner&&owner.hostPid&&owner.mainPid&&owner.exe){
+    return {
+      mode:'helper',helperPath,count:(processes||[]).length,source:'port',
+      host:{pid:owner.hostPid,exe:owner.exe,command:''},
+      main:{pid:owner.mainPid,exe:owner.exe,command:''},
+    };
+  }
+  // 2) 退回枚举匹配（枚举可信时它更精确：能区分 `--type=` 子进程）
+  const list=processes||[];
+  const host=list.find(entry=>/dsh-desktop-host[\\/]lib[\\/]index\.js/i.test(String(entry.command||'')));
+  const main=list.find(entry=>rootish(entry));
+  if(!host)return {mode:'process',reason:'no-host',count:list.length};
+  if(!main)return {mode:'process',reason:'no-main',count:list.length};
+  return {mode:'helper',helperPath,host,main,count:list.length,source:'enumerate'};
+}
+
+/**
+ * 端口 → 监听者 → 它的父进程。用来在没有可信进程枚举时定位「Host + 壳子」。
+ *
+ * 只读，不改任何东西。任何一步拿不到就返回 null（调用方会退回普通重启）。
+ */
+export function resolveOwnerByPort(port,{runCommand=null}={}){
+  const listenPort=Number(port)||0;
+  if(!listenPort)return Promise.resolve(null);
+  const execute=runCommand??((command,args)=>run(command,args,15000));
+  const script=[
+    `$c=Get-NetTCPConnection -LocalPort ${listenPort} -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1`,
+    'if(-not $c){ "{}"; exit 0 }',
+    '$h=Get-CimInstance Win32_Process -Filter ("ProcessId=" + $c.OwningProcess) -ErrorAction SilentlyContinue',
+    'if(-not $h){ "{}"; exit 0 }',
+    '$m=Get-CimInstance Win32_Process -Filter ("ProcessId=" + $h.ParentProcessId) -ErrorAction SilentlyContinue',
+    '@{hostPid=[int]$h.ProcessId;mainPid=[int]$h.ParentProcessId;exe=[string]$h.ExecutablePath;mainExe=[string]$m.ExecutablePath} | ConvertTo-Json -Compress',
+  ].join('; ');
+  return execute('powershell.exe',['-NoProfile','-NonInteractive','-Command',script]).then(result=>{
+    if(!result?.ok)return null;
+    let parsed=null;
+    try{parsed=JSON.parse(String(result.stdout||'').trim());}catch{return null;}
+    if(!parsed||!parsed.hostPid||!parsed.mainPid)return null;
+    const exe=String(parsed.mainExe||parsed.exe||'');
+    if(!exe)return null;
+    return {hostPid:Number(parsed.hostPid),mainPid:Number(parsed.mainPid),exe};
+  }).catch(()=>null);
+}
+
+/**
+ * 用插件自带的助手做「优雅重启」。
+ *
+ * 为什么不再自己 taskkill（2026-12-06 真机后果）：强杀 Electron 的 Host/渲染进程时，
+ * 还在运行的壳子认为自己崩了 —— 用户看到「应用无法启动或已意外停止 /
+ * Desktop renderer exited: killed」的崩溃弹窗；重启后的实例还可能因为 user-data-dir
+ * 与端口没释放而启动失败。
+ *
+ * 插件（`dsh-restart-button`，本机已装）的 restart-desktop.ps1 才是正确做法：
+ *   1. 校验 mainPid 跑的就是这个 exe、hostPid 是它的子进程（不满足就**什么都不做**）；
+ *   2. `NtSuspendProcess` 冻结 Electron 主进程 —— 壳子看不到 Host 离开，因此没有崩溃弹窗；
+ *   3. 让 Host 优雅退出（超时才强杀）；
+ *   4. 结束冻结的壳子与残留子进程；
+ *   5. **等 Web 端口释放**，再用原始命令行把应用启起来（失败会重试）。
+ * 我们只负责派它、读它的状态文件、把它的进度并进自己的阶段。
+ *
+ * @returns {Promise<boolean>} true = 已由助手接管（调用方不要再自己 kill/launch）
+ */
+export async function restartViaPluginHelper({helper,run,port,directory,listProcesses,processes:prelisted,emit,log,sleep,dryRun=false,debug=()=>{}}){
+  const processes=prelisted??await listProcesses();
+  const host=processes.find(entry=>/dsh-desktop-host[\\/]lib[\\/]index\.js/i.test(String(entry.command||'')));
+  const main=processes.find(entry=>rootish(entry));
+  debug({event:'helper-probe',helper,processes:processes.length,hostPid:host?.pid??null,mainPid:main?.pid??null,mainExe:main?.exe??null});
+  if(!host||!main){
+    log('restart: 找不到「壳子 + Host」结构，退回普通进程重启');
+    return false;
+  }
+  const statusFile=path.join(os.tmpdir(),`dsh-restart-button-pal-${run.id.slice(0,8)}.status`);
+  const spec={
+    mainPid:main.pid,
+    hostPid:host.pid,
+    exe:main.exe,
+    port:Number(port)||0,
+    statusFile,
+    logFile:path.join(directory,'plugin-restart.log'),
+    startDelayMs:700,
+    hostExitTimeoutSec:8,
+    dryRun:Boolean(dryRun),
+  };
+  try{fsSync.rmSync(statusFile,{force:true});}catch{}
+  await emit(run,'stopping','已用插件助手冻结客户端外壳，正在让 DSH 优雅退出…');
+  await new Promise((resolve,reject)=>{
+    let child;
+    try{
+      child=spawn('powershell.exe',['-NoProfile','-ExecutionPolicy','Bypass','-File',helper],{
+        env:{...process.env,DSH_RESTART_SPEC:JSON.stringify(spec)},
+        // 不要 detached：网关本来就比 DSH 活得久，助手不需要脱离父进程；
+        // 而 detached + stdio:ignore 在真机上让 PowerShell 一声不响地没执行（2026-12-06）。
+        stdio:'ignore',windowsHide:true,
+      });
+    }catch(error){reject(error);return;}
+    child.on('error',error=>{debug({event:'helper-spawn-error',message:String(error?.message||error)});reject(error);});
+    child.on('exit',code=>debug({event:'helper-exit',code}));
+    debug({event:'helper-spawn',pid:child.pid,spec:{mainPid:spec.mainPid,hostPid:spec.hostPid,exe:spec.exe,port:spec.port}});
+    resolve();
+  });
+  const deadline=Date.now()+90_000;
+  const seen=new Set();
+  let suspended=false;
+  let touched=false;
+  const startedAt=Date.now();
+  while(Date.now()<deadline){
+    await sleep(500);
+    let value='';
+    try{value=fsSync.readFileSync(statusFile,'utf8').trim();}catch{value='';}
+    if(value)touched=true;
+    // 助手 15 秒都没写状态 = 它根本没跑起来。此时**什么都还没改**（杀进程是助手干的），
+    // 所以安全放弃，绝不退回硬杀：硬杀会给用户弹崩溃框，比「这次没重启成功」糟糕得多。
+    if(!touched&&Date.now()-startedAt>15_000){
+      throw Error('插件助手没有响应（未改动任何进程，DSH 仍在正常运行）');
+    }
+    if(value.startsWith('failed'))throw Error(`插件助手报告失败：${value}`);
+    if(value.startsWith('dryrun ok')){
+      await emit(run,'stopping','演练：插件助手校验通过（'+value+'）');
+      return true;
+    }
+    if(value==='verified'&&!seen.has('verified')){
+      seen.add('verified');
+      await emit(run,'stopping','插件助手已校验进程结构，开始重启…');
+    }
+    if(value.includes('suspended')&&!seen.has('suspended')){
+      seen.add('suspended');
+      suspended=true;
+      await emit(run,'stopping','客户端外壳已冻结，正在关闭 DSH（不会弹崩溃提示）…');
+    }
+    // 助手在脚本结尾删掉状态文件 —— 那时它已经把应用启起来了。
+    if(!value&&suspended){
+      await emit(run,'stopped','电脑端已停止（由插件助手接管重启）');
+      await emit(run,'launching','正在启动 DSH 桌面端…');
+      return true;
+    }
+  }
+  throw Error('插件助手 90 秒内没有完成重启');
+}
+
+/**
+ * ready 之后补一次「把主窗口显示出来」。
+ *
+ * 真机取证（2026-12-06）：上一个实例被杀时窗口若处于隐藏/托盘状态，插件助手拉起
+ * 的新实例会以**隐藏窗口**启动 —— 进程和端口都正常（手机端显示重启完成），但
+ * 桌面上看不到 DSH，用户会以为电脑端没起来。这里在 ready 后等 10 秒（给 UI
+ * 加载时间），窗口仍是隐藏状态就温和地显示出来（SW_SHOWNOACTIVATE，不抢焦点）。
+ * 最小化的窗口 IsWindowVisible=true，不受影响。失败只记日志，不影响重启结果。
+ */
+async function ensureWindowVisible(port,log){
+  await sleep(10_000);
+  const owner=await resolveOwnerByPort(port);
+  if(!owner?.mainPid)return;
+  const script=`Add-Type @'
+using System;using System.Text;using System.Runtime.InteropServices;
+public class PalWindow{
+  [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowsProc cb, IntPtr lp);
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+  [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int c);
+  delegate bool EnumWindowsProc(IntPtr h, IntPtr lp);
+  public static int ShowIfHidden(uint target){
+    int shown=0;
+    EnumWindows((h,lp)=>{ uint pid; GetWindowThreadProcessId(h,out pid);
+      if(pid==target){ var c=new StringBuilder(128); GetClassName(h,c,128);
+        if(c.ToString()=="Chrome_WidgetWin_1"&&!IsWindowVisible(h)){ShowWindow(h,4);shown++;} }
+      return true; }, IntPtr.Zero);
+    return shown;
+  }
+}
+'@; [PalWindow]::ShowIfHidden([uint32]${owner.mainPid})`;
+  const result=await run('powershell.exe',['-NoProfile','-NonInteractive','-WindowStyle','Hidden','-Command',script],30000);
+  const shown=Number(String(result?.stdout||'').trim())||0;
+  if(shown>0)log(`restart: 新实例窗口处于隐藏状态，已温和显示（pid ${owner.mainPid}）`);
 }
 
 function powershellQuote(value){
@@ -215,6 +437,10 @@ export function createRestartService({directory,getTargetPort,findDshPort,log=()
       ?createDockerIo({...dockerConnection,container:containerName,log})
       :platform==='win32'?windowsIo({log}):posixIo({log});
   const progressFile=path.join(directory,'restart-progress.json');
+  const debugFile=path.join(directory,'control-debug.log');
+  function debug(fields){
+    try{fsSync.appendFileSync(debugFile,JSON.stringify({at:new Date().toISOString(),...fields})+'\\n');}catch{}
+  }
   /** runId → {id, reason, phase, steps, listeners, startedAt, finishedAt, failure} */
   const runs=new Map();
   let activeId=null;
@@ -322,28 +548,48 @@ export function createRestartService({directory,getTargetPort,findDshPort,log=()
           if(up===false)throw Error(`容器 ${containerName} 在 ${Math.round(READY_WAIT_MS/1000)} 秒内没有回到 Running`);
         }
       }else{
-        emit(run,'stopping','正在关闭 DSH 桌面端…');
-        const processes=await io.list();
-        if(!processes.length){
-          emit(run,'stopped','没有发现运行中的 DSH 进程（可能已经退出）');
-        }else{
-          // 启动模板必须在**杀之前**取好：真机上 DSH 是一棵树（主进程 + GPU/utility/渲染 +
-          // 每次工具调用的 runner 子进程），拿错了就会用一个渲染进程的参数去启动主程序。
-          target=pickLaunchTarget(processes);
-          // 只杀根：`taskkill /T` 自带子树，逐个杀子进程既慢又会和父进程的清理抢时序。
-          const roots=processes.filter(entry=>!isChildProcess(entry));
-          const victims=roots.length?roots:processes;
-          for(const entry of victims)await io.terminate(entry.pid);
-          const gone=await waitGone(victims.map(entry=>entry.pid),STOP_WAIT_MS);
-          emit(run,'stopped',gone?`已停止 ${victims.length} 个进程（含子进程）`:`进程未在 ${Math.round(STOP_WAIT_MS/1000)} 秒内退出，继续启动新实例`);
+        // 优先走插件自带的重启助手：它会冻结客户端外壳再重启，所以**不会**弹
+        // 「应用无法启动或已意外停止」。只有找不到/结构对不上时才退回硬杀。
+        const helperPath=(!dryRun&&platform==='win32')?findPluginHelper():null;
+        const listed=await io.list();
+        const owner=(!dryRun&&platform==='win32')?await resolveOwnerByPort(getTargetPort()??0):null;
+        const plan=resolveRestartPlan({processes:listed,helperPath,owner});
+        debug({event:'plan',mode:plan.mode,source:plan.source??null,reason:plan.reason??null,count:plan.count,owner:owner??null,
+          hostPid:plan.host?.pid??null,mainPid:plan.main?.pid??null,mainExe:plan.main?.exe??null});
+        let handled=false;
+        if(plan.mode==='helper'){
+          handled=await restartViaPluginHelper({
+            helper:plan.helperPath,run,directory,
+            port:getTargetPort()??0,
+            processes:listed,
+            listProcesses:()=>io.list(),
+            emit,log,sleep,debug,
+          });
         }
-        emit(run,'launching','正在启动 DSH 桌面端…');
-        const exe=target?.exe||'';
-        // 根进程通常只有 exe、没有参数（Electron 用上次的 profile 自恢复）。
-        // 真有参数就照抄 —— 但已经在 pickLaunchTarget 里排除了 --type= 与 runner.js。
-        const args=(target?.args?.length?target.args:splitCommandLine(target?.command||'').slice(1)).filter(Boolean);
-        if(!exe)throw Error('找不到 DSH 可执行文件，无法启动；请先在电脑上打开一次 DSH');
-        await io.launch(exe,args);
+        if(!handled){
+          emit(run,'stopping','正在关闭 DSH 桌面端…');
+          const processes=await io.list();
+          if(!processes.length){
+            emit(run,'stopped','没有发现运行中的 DSH 进程（可能已经退出）');
+          }else{
+            // 启动模板必须在**杀之前**取好：真机上 DSH 是一棵树（主进程 + GPU/utility/渲染 +
+            // 每次工具调用的 runner 子进程），拿错了就会用一个渲染进程的参数去启动主程序。
+            target=pickLaunchTarget(processes);
+            // 只杀根：`taskkill /T` 自带子树，逐个杀子进程既慢又会和父进程的清理抢时序。
+            const roots=processes.filter(entry=>!isChildProcess(entry));
+            const victims=roots.length?roots:processes;
+            for(const entry of victims)await io.terminate(entry.pid);
+            const gone=await waitGone(victims.map(entry=>entry.pid),STOP_WAIT_MS);
+            emit(run,'stopped',gone?`已停止 ${victims.length} 个进程（含子进程）`:`进程未在 ${Math.round(STOP_WAIT_MS/1000)} 秒内退出，继续启动新实例`);
+          }
+          emit(run,'launching','正在启动 DSH 桌面端…');
+          const exe=target?.exe||'';
+          // 根进程通常只有 exe、没有参数（Electron 用上次的 profile 自恢复）。
+          // 真有参数就照抄 —— 但已经在 pickLaunchTarget 里排除了 --type= 与 runner.js。
+          const args=(target?.args?.length?target.args:splitCommandLine(target?.command||'').slice(1)).filter(Boolean);
+          if(!exe)throw Error('找不到 DSH 可执行文件，无法启动；请先在电脑上打开一次 DSH');
+          await io.launch(exe,args);
+        }
       }
       if(dryRun){
         await sleep(800);
@@ -354,6 +600,8 @@ export function createRestartService({directory,getTargetPort,findDshPort,log=()
         if(!port)throw Error(`启动后 ${Math.round(READY_WAIT_MS/1000)} 秒内没有探到 DSH 端口`);
         emit(run,'listening',`端口 ${port} 已监听`);
         emit(run,'ready','DSH 已应答（端口指纹校验通过）');
+        // 不阻塞 done：窗口显示是锦上添花，失败不影响重启结果。
+        if(platform==='win32')void ensureWindowVisible(port,log).catch(()=>{});
       }
       const seconds=((Date.now()-run.startedAt)/1000).toFixed(1);
       emit(run,'done',`重启完成，用时 ${seconds} 秒`);
@@ -364,33 +612,89 @@ export function createRestartService({directory,getTargetPort,findDshPort,log=()
     }
   }
 
-  /** Cookie → DSH 鉴权探针：只有已登录用户能让它 200。 */
+  /**
+   * 鉴权探针的诊断日志。
+   *
+   * 真机排查时最难回答的问题是「到底是我没带凭据、还是电脑端不认」。所以每次都记
+   * 一行：探针拿到的 HTTP 状态 + Cookie 的**名字**（值绝不落盘）+ 失败时的错误码。
+   * 没有这行，翻车时只能靠猜 —— 2026-12-06 就是靠它定位到「发来的是 dsh_pair，
+   * 而我拿它去问了 DSH 自己的 /api」的。
+   */
+  const authLogFile=path.join(directory,'control-auth.log');
+  function logAuth(fields){
+    const line=JSON.stringify({at:new Date().toISOString(),targetPort:getTargetPort(),...fields});
+    void fs.appendFile(authLogFile,line+'\n',{mode:0o600}).catch(()=>{});
+  }
+  /** 只取 Cookie 名，值一律不写。 */
+  function cookieNames(cookie){
+    return String(cookie||'').split(';').map(part=>part.split('=')[0].trim()).filter(Boolean).join(',')||'(none)';
+  }
+
+  /**
+   * 鉴权探针：把手机带来的 Cookie 交给**插件自己的配对闸门**验一次。
+   *
+   * 2026-12-06 真机踩到的两个坑（都在这里修正）：
+   *  1. 手机发来的是 `dsh_pair` —— 远程访问插件的**配对 Cookie**，不是 DSH 的登录
+   *     Cookie。拿它去问 DSH 的 `/api/session/list` 只会得到 `403 forbidden`。
+   *  2. 真正的闸门在 **`/remote/api/...`** 这一段（插件的设备鉴权）：没配对时回
+   *     `403 {"error":{"code":"unpaired"}}`，配对有效才把请求转给 DSH。
+   * 所以探针走 `/remote/api/session/list`，并且**不**转发 Host/Origin —— 带着公开
+   * Host 反而会让它被当成跨源请求。
+   */
   async function authenticated(cookie){
-    if(!cookie)return false;
+    if(!cookie){
+      logAuth({result:'no-cookie'});
+      return false;
+    }
     const port=getTargetPort();
-    if(!port)return false;
+    if(!port){
+      logAuth({result:'no-target',cookieNames:cookieNames(cookie)});
+      return false;
+    }
     const body=JSON.stringify({type:'client-request',rpcId:'pal-control-auth',method:'session/list',payload:{args:{_request:{}}}});
+    const headers={
+      'content-type':'application/json','content-length':Buffer.byteLength(body),
+      'accept-encoding':'identity','cookie':String(cookie),
+    };
     return new Promise(resolve=>{
       let settled=false;
       const finish=value=>{if(!settled){settled=true;resolve(value);}};
       const req=http.request({
-        host:'127.0.0.1',port,path:'/api/session/list',method:'POST',timeout:5000,
-        headers:{'content-type':'application/json','content-length':Buffer.byteLength(body),
-          'accept-encoding':'identity','cookie':String(cookie)},
+        host:'127.0.0.1',port,path:'/remote/api/session/list',method:'POST',timeout:8000,headers,
       },reply=>{
         const chunks=[];
         reply.on('data',chunk=>{if(chunks.length<32)chunks.push(chunk);});
         reply.on('end',()=>{
-          if(reply.statusCode!==200)return finish(false);
+          const text=Buffer.concat(chunks).toString('utf8');
+          if(reply.statusCode!==200){
+            // 403 且 code=unpaired = 这台手机没配对（或 Cookie 过期）；401 = 需要登录。
+            const code=(()=>{try{return JSON.parse(text)?.result?.error?.code??'';}catch{return '';}})();
+            logAuth({result:'http-'+reply.statusCode,errorCode:code||null,body:text.slice(0,120),cookieNames:cookieNames(cookie)});
+            return finish(false);
+          }
           try{
-            const envelope=JSON.parse(Buffer.concat(chunks).toString('utf8'));
-            finish(envelope?.result?.ok!==false);
-          }catch{finish(false);}
+            const envelope=JSON.parse(text);
+            const ok=envelope?.result?.ok!==false;
+            logAuth({result:ok?'ok':'rpc-not-ok',cookieNames:cookieNames(cookie)});
+            finish(ok);
+          }catch{
+            logAuth({result:'unparsable',body:text.slice(0,120),cookieNames:cookieNames(cookie)});
+            finish(false);
+          }
         });
-        reply.on('error',()=>finish(false));
+        reply.on('error',error=>{
+          logAuth({result:'reply-error',detail:String(error?.message||error)});
+          finish(false);
+        });
       });
-      req.on('timeout',()=>{req.destroy();finish(false);});
-      req.on('error',()=>finish(false));
+      req.on('timeout',()=>{
+        logAuth({result:'timeout',cookieNames:cookieNames(cookie)});
+        req.destroy();finish(false);
+      });
+      req.on('error',error=>{
+        logAuth({result:'request-error',detail:String(error?.message||error)});
+        finish(false);
+      });
       req.end(body);
     });
   }
@@ -409,13 +713,18 @@ export function createRestartService({directory,getTargetPort,findDshPort,log=()
     try{
       if(pathname===`${CONTROL_PREFIX}/restart`&&req.method==='POST'){
         if(activeId){const current=getRun(activeId);return send(409,{ok:false,error:'busy',runId:current?.id??null,phase:current?.phase??''});}
+        // 没带 Cookie 和「带了但电脑端不认」是两件事：前者是 App 没取到凭据（多半是
+        // 页面还没加载完/后台被冻住），后者是登录态过期。分开报，用户才知道该点哪里。
+        if(!String(req.headers.cookie||'').trim()){
+          return send(401,{ok:false,error:'no-cookie',detail:'请求没带登录凭据'});
+        }
         const now=Date.now();
         history=history.filter(at=>now-at<3_600_000);
         if(history.length>=HOURLY_LIMIT)return send(429,{ok:false,error:'hourly-limit',retryAfterMs:60_000});
         const last=history[history.length-1];
         if(last&&now-last<RATE_LIMIT_MS)return send(429,{ok:false,error:'rate-limited',retryAfterMs:RATE_LIMIT_MS-(now-last)});
         const allowed=await authenticated(req.headers.cookie);
-        if(!allowed)return send(401,{ok:false,error:'auth-required',detail:'需要已登录 DSH 的会话（Cookie 未通过 DSH 鉴权）'});
+        if(!allowed)return send(401,{ok:false,error:'auth-required',detail:'手机与电脑端的配对凭据没通过校验（见 control-auth.log）'});
         const reason='远程重启';
         const run={id:randomBytes(16).toString('hex'),reason,phase:'accepted',steps:[],listeners:new Set(),startedAt:now,finishedAt:0,failure:''};
         runs.set(run.id,run);

@@ -39,6 +39,9 @@ enum class RestartPhase {
 
 data class RestartEvent(val phase: RestartPhase, val message: String, val seq: Int)
 
+/** 网关 `/pal-control/status` 里「正在进行/刚结束」的那次重启的快照。 */
+data class RestartSnapshot(val runId: String, val phase: RestartPhase, val startedAt: Long)
+
 /**
  * 一次重启请求的受理结果。
  *
@@ -77,13 +80,36 @@ object RestartProtocol {
         )
     }
 
+    /**
+     * 解析 `/pal-control/status` 的响应。没有 run（idle）或解析不了都返回 null。
+     *
+     * 「发起请求超时」不等于「网关没收到」——移动网络上 POST 迟到 8 秒是实测过的，
+     * App 12 秒超时时网关那边其实已经在重启了。用这个接口把进度接回来。
+     */
+    fun parseStatus(body: String): RestartSnapshot? {
+        val json = runCatching { JSONObject(body) }.getOrNull() ?: return null
+        val run = json.optJSONObject("run") ?: return null
+        val runId = run.optString("id").takeIf { it.isNotBlank() } ?: return null
+        val phase = RestartPhase.parse(run.optString("phase")) ?: return null
+        return RestartSnapshot(runId, phase, run.optLong("startedAt", 0))
+    }
+
     /** 把 HTTP 结果翻译成用户能行动的一句话。 */
     fun parseStart(status: Int, body: String): RestartStart {
         val json = runCatching { JSONObject(body) }.getOrNull()
         val runId = json?.optString("runId")?.takeIf { it.isNotBlank() }
         return when (status) {
             202 -> RestartStart(runId = runId, message = "已开始重启电脑端")
-            401 -> RestartStart(authRequired = true, message = "手机端还没登录电脑端 DSH，先在页面上完成登录再试")
+            401 -> RestartStart(
+                authRequired = true,
+                message = if (json?.optString("error") == "no-cookie") {
+                    // 手机端没拿到凭据（页面还没加载完，或后台被系统冻结过）
+                    "没取到登录凭据：先在 App 里打开一次工作台，等对话界面出来再回来点重启"
+                } else {
+                    // 带了凭据但电脑端不认（登录态过期，或 Cookie 被清过）
+                    "电脑端没通过登录校验：重新打开一次工作台完成登录，再回来点重启"
+                },
+            )
             403 -> RestartStart(message = "入口校验没通过：当前地址不是这台电脑的合法入口")
             409 -> RestartStart(busy = true, runId = runId, message = "电脑端正在重启中，等它跑完")
             429 -> RestartStart(

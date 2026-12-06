@@ -4,7 +4,7 @@ import http from 'node:http';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import {createRestartService,splitCommandLine,isDshProcess,isChildProcess,pickLaunchTarget} from './restart-service.mjs';
+import {createRestartService,splitCommandLine,isDshProcess,isChildProcess,pickLaunchTarget,restartViaPluginHelper,rootish} from './restart-service.mjs';
 
 /**
  * 远程重启协调器的行为测试。
@@ -15,16 +15,23 @@ import {createRestartService,splitCommandLine,isDshProcess,isChildProcess,pickLa
  * 其它回 401。这样「鉴权必须是 DSH 说了算」这条不变量被真的测到，而不是打桩绕过。
  */
 
+/**
+ * 假插件闸门：行为照着 `@linxin666/dsh-remote-web-ui` 的真实现来 ——
+ *   - 没有 `dsh_pair`（或值不对）→ 403 `{"result":{"ok":false,"error":{"code":"unpaired"}}}`
+ *   - 配对有效 → 200 正常转发 session/list
+ * 早期版本这里是「假 DSH 的 /api/session/list」，把路径和信任锚点都写错了，
+ * 真机上因此出现「明明登录了却被判未登录」。所以这里必须锚在真形状上。
+ */
 function fakeDsh(){
   return new Promise(resolve=>{
     const server=http.createServer((req,res)=>{
-      if(req.method==='POST'&&req.url==='/api/session/list'){
+      if(req.method==='POST'&&req.url==='/remote/api/session/list'){
         req.resume();
         req.on('end',()=>{
           const cookie=String(req.headers.cookie||'');
-          if(!cookie.includes('good')){
-            const body=JSON.stringify({ok:false,error:'unauthorized'});
-            res.writeHead(401,{'content-type':'application/json','content-length':Buffer.byteLength(body)});
+          if(!cookie.includes('dsh_pair=good')){
+            const body=JSON.stringify({type:'server-response',result:{ok:false,error:{code:'unpaired',message:'this device is not paired with the desktop'}}});
+            res.writeHead(403,{'content-type':'application/json','content-length':Buffer.byteLength(body)});
             res.end(body);
             return;
           }
@@ -107,6 +114,23 @@ test('命令行拆分与进程识别只认 DSH 本体',()=>{
  * 这一组全部来自 2026-12-06 的真机取证。当时的两个缺陷都会导致「重启把用户环境搞坏」：
  * 把枚举器自己算进清单、以及拿渲染进程的参数当启动模板。
  */
+test('找不到「壳子+Host」结构时不硬来，交给调用方退回普通重启',async()=>{
+  const phases=[];
+  const handled=await restartViaPluginHelper({
+    helper:'C:\\fake\\restart-desktop.ps1',
+    run:{id:'a'.repeat(32)},
+    port:1,
+    directory:os.tmpdir(),
+    // 只有壳子、没有 Host：助手会先校验再动手，所以这里必须原样退回、不产生任何阶段
+    listProcesses:async()=>[{pid:1,name:'DeepSeek Harness.exe',exe:'C:\\h\\DeepSeek Harness.exe',command:'"C:\\h\\DeepSeek Harness.exe"'}],
+    emit:async(_run,phase)=>phases.push(phase),
+    log:()=>{},
+    sleep:async()=>{},
+  });
+  assert.equal(handled,false);
+  assert.deepEqual(phases,[]);
+});
+
 test('枚举器自己不会被当成 DSH',()=>{
   const enumerator={
     pid:9001,
@@ -128,8 +152,12 @@ test('Electron 子进程被认作 DSH 但不能当启动模板',()=>{
   assert.equal(isChildProcess(main),false);
   // CIM 返回顺序任意：渲染进程排第一时，也必须挑到主进程
   assert.equal(pickLaunchTarget([renderer,runner,main]).pid,1);
-  // 只有子进程在（主进程已经死了）：宁可返回 null 报错，也不拿渲染进程的参数乱启动
-  assert.equal(pickLaunchTarget([runner,renderer]),null);
+  // 只有子进程在（主进程刚好没枚举到）：仍然要能拿到 exe，否则会把 DSH 停在关闭状态。
+  // 但**绝不能**把子进程的参数当启动模板，所以参数必须清空。
+  const fallback = pickLaunchTarget([runner,renderer]);
+  assert.equal(fallback.exe,exe);
+  assert.deepEqual(fallback.args,[]);
+  assert.equal(fallback.command,'');
   assert.equal(pickLaunchTarget([]),null);
 });
 
@@ -145,17 +173,18 @@ test('控制面：无授权拒绝、授权后有进度、限流生效',async()=>
   });
   const control=await startControl(service);
   try{
-    // 1) 没有 Cookie：必须 401，且不能产生任何 run
+    // 1) 没有 Cookie：必须 401，且要和「带了但不认」区分开
     const denied=await call(control.port,{method:'POST',path:'/pal-control/restart',headers:{'content-length':'0'}});
     assert.equal(denied.status,401);
-    assert.equal(JSON.parse(denied.body).error,'auth-required');
+    assert.equal(JSON.parse(denied.body).error,'no-cookie');
 
     // 2) 伪造 Cookie（DSH 会回 401）：同样拒绝 —— 鉴权判据是 DSH，不是我们自己猜
-    const forged=await call(control.port,{method:'POST',path:'/pal-control/restart',headers:{cookie:'pal=bad','content-length':'0'}});
+    const forged=await call(control.port,{method:'POST',path:'/pal-control/restart',headers:{cookie:'dsh_pair=bogus','content-length':'0'}});
     assert.equal(forged.status,401);
+    assert.equal(JSON.parse(forged.body).error,'auth-required');
 
     // 3) 真 Cookie：202 + runId
-    const accepted=await call(control.port,{method:'POST',path:'/pal-control/restart',headers:{cookie:'pal=good','content-length':'0'}});
+    const accepted=await call(control.port,{method:'POST',path:'/pal-control/restart',headers:{cookie:'dsh_pair=good','content-length':'0'}});
     assert.equal(accepted.status,202);
     const payload=JSON.parse(accepted.body);
     assert.equal(payload.ok,true);
@@ -175,7 +204,7 @@ test('控制面：无授权拒绝、授权后有进度、限流生效',async()=>
     assert.equal(saved.steps.at(-1).phase,'done');
 
     // 6) 限流：紧接着第二次必须 429
-    const limited=await call(control.port,{method:'POST',path:'/pal-control/restart',headers:{cookie:'pal=good','content-length':'0'}});
+    const limited=await call(control.port,{method:'POST',path:'/pal-control/restart',headers:{cookie:'dsh_pair=good','content-length':'0'}});
     assert.equal(limited.status,429);
     assert.equal(JSON.parse(limited.body).error,'rate-limited');
 

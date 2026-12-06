@@ -1,6 +1,5 @@
 package com.dsh.mobile.ui.screen
 
-import android.webkit.CookieManager
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -78,9 +77,11 @@ fun RemoteRestartDialog(
         phase = null
         requested = true
         // Cookie 只能在主线程取（WebView 的 CookieManager 就是这么个脾气）。
+        // 取哪个 URL 由 RemoteRestart 统一决定：必须带 /remote/api 前缀，
+        // 否则 DSH 的路径受限 Cookie 取回来是空串（真机上已经踩过）。
         val origin = profile?.baseUrl.orEmpty()
-        val cookie = runCatching { CookieManager.getInstance().getCookie(origin) }.getOrNull().orEmpty()
-        RunLog.info("Restart", "dialog request origin=${com.dsh.mobile.core.ConnectionAddress.origin(origin) ?: "?"}")
+        val cookie = RemoteRestart.readCookie(origin)
+        RunLog.info("Restart", "dialog request origin=${com.dsh.mobile.core.ConnectionAddress.origin(origin) ?: "?"} cookie=${if (cookie.isBlank()) "empty" else "present"}")
         scope.launch {
             val target = profile
             if (target == null) {
@@ -88,7 +89,15 @@ fun RemoteRestartDialog(
                 failure = "还没有连过电脑端，先用扫码/地址连一次再回来"
                 return@launch
             }
-            val start = RemoteRestart.start(target, cookie)
+            val clickedAt = System.currentTimeMillis()
+            var start = RemoteRestart.start(target, cookie)
+            if (!start.ok) {
+                // 「连不上」可能只是响应没按时回来 —— 请求其实已经让网关开始重启了
+                // （真机实测：移动网络上 POST 迟到 8 秒，App 12 秒超时，重启却真在执行）。
+                // 查一次网关状态，有本次点击触发的 run 就照常订阅进度，不给假失败。
+                val live = RemoteRestart.liveRun(target, cookie, clickedAt)
+                if (live != null) start = live
+            }
             if (!start.ok) {
                 starting = false
                 failure = start.message

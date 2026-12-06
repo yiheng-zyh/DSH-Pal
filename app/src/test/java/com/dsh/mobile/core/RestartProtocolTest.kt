@@ -1,7 +1,8 @@
-package com.dsh.mobile.core
+﻿package com.dsh.mobile.core
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -81,6 +82,19 @@ class RestartProtocolTest {
     }
 
     @Test
+    fun `missing cookie and rejected cookie give different advice`() {
+        // 「App 没取到凭据」和「凭据被电脑端拒绝」处理方式不同：
+        // 前者是页面还没加载完（真机上第一次试就是这个），后者是登录态过期。
+        val missing = RestartProtocol.parseStart(401, """{"ok":false,"error":"no-cookie"}""")
+        val rejected = RestartProtocol.parseStart(401, """{"ok":false,"error":"auth-required"}""")
+        assertTrue(missing.authRequired)
+        assertTrue(rejected.authRequired)
+        assertTrue(missing.message.contains("登录凭据"))
+        assertTrue(rejected.message.contains("登录校验"))
+        assertNotEquals(missing.message, rejected.message)
+    }
+
+    @Test
     fun `already running reports busy and keeps the run id`() {
         val start = RestartProtocol.parseStart(409, """{"ok":false,"error":"busy","runId":"cafe"}""")
         assertTrue(start.busy)
@@ -117,5 +131,23 @@ class RestartProtocolTest {
             assertTrue("阶段 $phase 缺少本地兜底文案", RestartProtocol.describe(phase, "  ").isNotBlank())
         }
         assertEquals("网关原文", RestartProtocol.describe(RestartPhase.STOPPING, "网关原文"))
+    }
+
+    @Test
+    fun `status snapshot is parsed from the gateway reply`() {
+        val snapshot = RestartProtocol.parseStatus(
+            """{"ok":true,"phase":"stopping","run":{"id":"r1","phase":"stopping","startedAt":1764600000000}}""",
+        )
+        assertEquals("r1", snapshot?.runId)
+        assertEquals(RestartPhase.STOPPING, snapshot?.phase)
+        assertEquals(1764600000000L, snapshot?.startedAt)
+    }
+
+    @Test
+    fun `status without a live run parses to null, not a fake run`() {
+        assertNull(RestartProtocol.parseStatus("""{"ok":true,"phase":"idle","run":null}"""))
+        assertNull(RestartProtocol.parseStatus("""{"ok":true,"phase":"idle"}"""))
+        assertNull(RestartProtocol.parseStatus(""))
+        assertNull(RestartProtocol.parseStatus("not json"))
     }
 }
