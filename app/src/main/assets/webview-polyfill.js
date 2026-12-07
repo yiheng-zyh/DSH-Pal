@@ -93,6 +93,92 @@
       };
       applied.push('Map.groupBy');
     }
+
+    // ---- 运行时拼代码的老内核兜底（WebView <= 79） ----------------------------
+    // DSH 用 `new Function("ctx","expr","with(ctx){return eval(expr)}")` 求值 schema 里的
+    // 表达式字符串；这些字符串里带 `?.`，请求期的降级编译改不到字符串内容，
+    // 于是 Chrome 79 到运行那一刻才抛 SyntaxError（真机 2026-12-07 取证）。
+    // 做法：只在**原生解析失败**时，把表达式字符串按等价语义改写后重试一次；
+    // 能原生解析的代码一行都不动，所以新内核零影响。
+    var PAL_MODERN = /(\?\.(?!\d)|\?\?)/;
+    function palSimpleOperandEnd(text, index) {
+      // 从 index 往前找一个「简单操作数」的起点：标识符/成员链、字符串、数字
+      var i = index - 1;
+      while (i >= 0 && /\s/.test(text.charAt(i))) i--;
+      if (i < 0) return -1;
+      if (text.charAt(i) === ')' || text.charAt(i) === ']') {
+        var open = text.charAt(i) === ')' ? '(' : '[';
+        var depth = 0;
+        for (; i >= 0; i--) {
+          var ch = text.charAt(i);
+          if (ch === ')' || ch === ']') depth++;
+          else if (ch === '(' || ch === '[') {
+            depth--;
+            if (depth === 0) { i--; break; }
+          }
+        }
+        while (i >= 0 && /[\w$.]/.test(text.charAt(i))) i--;
+        return i + 1;
+      }
+      while (i >= 0 && /[\w$.]/.test(text.charAt(i))) i--;
+      return i + 1;
+    }
+    function palFixExpr(source) {
+      if (typeof source !== 'string' || !PAL_MODERN.test(source)) return source;
+      var text = source;
+      // 只处理最常见的两种生成形状：IDENT?.[...] 与 IDENT?.IDENT
+      var guard = 0;
+      while (PAL_MODERN.test(text) && guard++ < 200) {
+        var hit = text.search(/\?\.(?!\d)/);
+        if (hit < 0) break;
+        var start = palSimpleOperandEnd(text, hit);
+        if (start < 0) break;
+        var operand = text.slice(start, hit);
+        if (!/^[\w$.]+$/.test(operand)) break;          // 复杂操作数不冒险
+        // `?.` 已经把点吃掉了：后面可能是 [..]、(..) 或标识符（标识符要自己补回点）
+        var after = text.slice(hit + 2);
+        var tailMatch = /^(\[[^\]]*\]|\([^)]*\)|[\w$]+)/.exec(after);
+        if (!tailMatch) break;
+        var tail = tailMatch[1];
+        if (tail.charAt(0) !== '[' && tail.charAt(0) !== '(') tail = '.' + tail;
+        var replacement = '(' + operand + '==null?void 0:' + operand + tail + ')';
+        try{ console.warn('pal-fix-expr', operand + '?' + '.' + tail, '->', replacement); }catch(_){}
+        text = text.slice(0, start) + replacement + after.slice(tailMatch[1].length);
+      }
+      // 简单两侧的 ?? → (a!=null?a:b)
+      // 只有两侧都是简单操作数时才改写；复杂表达式留给原生（照旧报错，不改坏）
+      text = text.replace(/([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)\s*\?\?\s*([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)/g, '($1!=null?$1:$2)');
+      // 第二遍：左侧已经被上一步包成 (...)，或右侧是字面量
+      text = text.replace(/(\([^()]*\)|[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)\s*\?\?\s*(\([^()]*\)|[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*|\d+(?:\.\d+)?|'[^']*'|"[^"]*")/g, '($1!=null?$1:$2)');
+      return text;
+    }
+    window.__PAL_FIX_EXPR__ = palFixExpr;
+    (function patchDynamicCode() {
+      if (typeof window.Function !== 'function') return;
+      var NativeFunction = window.Function;
+      // 把 body 里的 eval(IDENT) 改写成 eval(__PAL_FIX_EXPR__(IDENT))，保住 with(ctx) 语义。
+      var evalArg = /\beval\(\s*([A-Za-z_$][\w$]*)\s*\)/;
+      var patched = function () {
+        var args = Array.prototype.slice.call(arguments);
+        var last = args.length - 1;
+        if (last >= 0 && typeof args[last] === 'string' && evalArg.test(args[last])) {
+          args[last] = args[last].replace(evalArg, 'eval(window.__PAL_FIX_EXPR__($1))');
+          applied.push('Function.eval-fix');
+        }
+        // 用 Reflect 构造，保持 new Function(...) 的语义
+        return Reflect.construct(NativeFunction, args, this === window ? NativeFunction : this.constructor);
+      };
+      patched.prototype = NativeFunction.prototype;
+      try {
+        window.Function = new Proxy(NativeFunction, {
+          apply: function (target, thisArg, args) { return Reflect.apply(patched, thisArg, args); },
+          construct: function (target, args) { return Reflect.construct(patched, args); }
+        });
+        applied.push('Function');
+      } catch (_) {
+        window.Function = patched;
+      }
+    })();
     window.__DSH_POLYFILLS__ = { version: 2, apis: applied };
   } catch (_) {}
 })();

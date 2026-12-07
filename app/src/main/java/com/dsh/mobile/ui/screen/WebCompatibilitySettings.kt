@@ -1,8 +1,16 @@
 package com.dsh.mobile.ui.screen
 
 import android.webkit.WebView
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -12,6 +20,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.text.font.FontWeight
 import com.dsh.mobile.core.SettingsStore
 import com.dsh.mobile.core.WebFilePolicy
@@ -21,6 +30,7 @@ import com.dsh.mobile.ui.web.WebPluginCompatibility
 import com.dsh.mobile.ui.web.reloadPairedPage
 import org.json.JSONObject
 import top.yukonga.miuix.kmp.basic.Text
+import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 private const val WallpaperPlugin = "dsh-plugin-wallpaper-engine"
 private const val PluginPauseImpact = "暂停仅作用于当前连接在这台手机上的网页。插件提供的入口、样式或交互可能消失，依赖这些功能的页面也可能异常。"
@@ -52,6 +62,7 @@ internal fun WebCompatibilitySettings(settings: SettingsStore, webView: WebView?
             Text("连接 DSH 后，可为这个连接调整网页兼容设置。")
             return@Column
         }
+        WebViewUpdateCard(webView)
         SettingsGroup("网页显示") {
             Column(Modifier.padding(horizontal = 16.dp)) {
                 ToggleRow("使用 DSH 原始网页", "暂停 Pal 对网页布局、外观和交互的调整。", edited.originalPage) {
@@ -147,6 +158,94 @@ internal fun WebCompatibilitySettings(settings: SettingsStore, webView: WebView?
 private fun JSONObject?.packageNames(key: String): Set<String> {
     val array = this?.optJSONArray(key) ?: return emptySet()
     return (0 until minOf(array.length(), 512)).map(array::optString).filter(WebPluginBundles::canPause).toSet()
+}
+
+/**
+ * 「系统 WebView」体检卡片。
+ *
+ * 只做三件确实做得到的事（2026-12-07 与用户对齐过边界）：
+ *   1. 读出当前版本并判断是否低于 DSH 要求的 Chrome 80；
+ *   2. 需要更新时给一个入口，打开**官方**渠道（Play 商店深链，没有商店退回网页）；
+ *   3. 用户装完回来，轮询到版本变化就自动清缓存并刷新页面。
+ *
+ * 刻意不做的事：不自动下载安装包、不伪造下载百分比。原因写在 `WebViewUpdate` 的注释里 ——
+ * WebView 是系统组件，官方只通过商店分发，第三方镜像签名常常不匹配，静默安装也不可能。
+ */
+@Composable
+private fun WebViewUpdateCard(webView: WebView?) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    var info by remember { mutableStateOf(com.dsh.mobile.core.WebViewUpdate.info(context)) }
+    var updating by remember { mutableStateOf(false) }
+    var waited by remember { mutableStateOf(0) }
+    var note by remember { mutableStateOf<String?>(null) }
+    val baseline = remember { info }
+
+    // 从商店回来后自动复查：每 2 秒读一次版本，检测到升级就刷新页面。
+    LaunchedEffect(updating) {
+        if (!updating) return@LaunchedEffect
+        waited = 0
+        while (updating && waited < 180) {
+            kotlinx.coroutines.delay(2000)
+            waited += 2
+            val now = com.dsh.mobile.core.WebViewUpdate.info(context)
+            if (com.dsh.mobile.core.WebViewUpdate.upgraded(baseline, now)) {
+                info = now
+                updating = false
+                note = "更新完成：Chrome ${now?.chromeMajor ?: "?"}，已清缓存并刷新页面"
+                runCatching { webView?.clearCache(true) }
+                webView?.let { com.dsh.mobile.ui.web.reloadPairedPage(it) }
+            }
+        }
+        if (updating) {
+            updating = false
+            note = "还没检测到版本变化。若商店里显示「已是最新」或「不兼容」，说明这台机型的 WebView 只能随系统更新。"
+        }
+    }
+
+    SettingsGroup("系统 WebView") {
+        Column(Modifier.padding(horizontal = 16.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(info?.summary ?: "读不到系统 WebView 信息", fontWeight = FontWeight.Medium)
+            SettingsHint(com.dsh.mobile.core.WebViewUpdate.verdict(info))
+            if (updating) {
+                Text("正在等待安装完成…已等待 $waited 秒", fontSize = 13.sp)
+                // 不确定进度条：装包由系统安装器完成，我们只知道「装完了」这一刻，绝不画假百分比。
+                val transition = androidx.compose.animation.core.rememberInfiniteTransition(label = "webview-update")
+                val fraction by transition.animateFloat(
+                    initialValue = 0.15f,
+                    targetValue = 0.9f,
+                    animationSpec = androidx.compose.animation.core.infiniteRepeatable(
+                        animation = androidx.compose.animation.core.tween(900),
+                        repeatMode = androidx.compose.animation.core.RepeatMode.Reverse,
+                    ),
+                    label = "webview-update-fraction",
+                )
+                androidx.compose.foundation.layout.Box(
+                    Modifier.fillMaxWidth().height(4.dp)
+                        .background(MiuixTheme.colorScheme.secondaryVariant, androidx.compose.foundation.shape.RoundedCornerShape(2.dp)),
+                ) {
+                    androidx.compose.foundation.layout.Box(
+                        Modifier.fillMaxWidth(fraction).height(4.dp)
+                            .background(MiuixTheme.colorScheme.primary, androidx.compose.foundation.shape.RoundedCornerShape(2.dp)),
+                    )
+                }
+            }
+            note?.let { SettingsHint(it) }
+        }
+        val packageName = info?.packageName.orEmpty()
+        if (info?.updatable == true && !updating) {
+            SettingsDivider()
+            SettingsAction("打开官方商店更新", primary = false) {
+                val intent = com.dsh.mobile.core.WebViewUpdate.updateIntent(context, packageName)
+                if (intent == null) {
+                    note = "没有找到可用的官方更新渠道"
+                } else {
+                    runCatching { context.startActivity(intent) }
+                    updating = true
+                    note = null
+                }
+            }
+        }
+    }
 }
 
 private val diagnosePage = """

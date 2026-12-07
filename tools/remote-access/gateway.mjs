@@ -3,12 +3,14 @@ import {gzipSync} from 'node:zlib';
 import {createPerformanceMonitor} from './performance.mjs';
 import net from 'node:net';
 import os from 'node:os';
+import fsSync from 'node:fs';
+import pathMod from 'node:path';
 import {pipeline} from 'node:stream';
 import {origin,port} from './config.mjs';
 import {egoEventsOnly} from './ego-events.mjs';
 import {fileMetadataTransform} from './file-metadata.mjs';
 import {sessionFileEventsTransform} from './session-file-events.mjs';
-import {legacyClient,forcedLegacy,isAssetPath,isHtmlPath,downlevel,downlevelHtml} from './legacy-web.mjs';
+import {legacyClient,forcedLegacy,isAssetPath,isHtmlPath,downlevel,downlevelHtml,lastDownlevelError} from './legacy-web.mjs';
 import {canRecoverLanding,unavailableLanding} from './unavailable.mjs';
 
 /**
@@ -119,6 +121,14 @@ export function createGateway({publicOrigin,getTargetPort,getDirectEntries,getTu
     return 'other';
   }
   const legacyStats={html:0,js:0,htmlPass:0,jsPass:0};
+  /** 老内核资源处理追踪：写到数据目录，便于真机取证（网关控制台输出在计划任务里看不到）。 */
+  function legacyTrace(entry){
+    try{
+      const dir=process.env.LOCALAPPDATA?pathMod.join(process.env.LOCALAPPDATA,'DSHPal','remote-access'):null;
+      if(!dir)return;
+      fsSync.appendFileSync(pathMod.join(dir,'legacy-web.log'),JSON.stringify({at:new Date().toISOString(),...entry})+'\n');
+    }catch{}
+  }
   const statistics={requests:0,completed:0,active:0,failed:0,cancelled:0,responseBytes:0,remoteResponses:0,remoteErrors:0,upgrades:0,webSocketAccepted:0,taskMuxAccepted:0,upgradeClientBytes:0,directRequests:0};
   function allowed(req,upgrade=false){
     const hostHeader=req.headers.host;
@@ -314,9 +324,31 @@ export function createGateway({publicOrigin,getTargetPort,getDirectEntries,getTu
       // 旧 WebView（Chrome <= 79）拿到的 JS 要先降级编译，否则 ?. / ?? 直接解析失败（白屏）。
       // 只对前端资源与插件包生效；新内核完全走原路径。
       const legacyMode=legacyClient(req)||forcedLegacy(req);
+      // 诊断：记录每个 HTML/JS 请求的 UA 主版本与是否被判为老内核（真机上这是唯一能分辨
+      // 「页面到底是不是我们转的」的手段）。
+      if(/text\/html|\/assets\/|\/plugins\//.test(String(req.headers.accept||'')+parsed.pathname)||isHtmlPath(parsed.pathname)||isAssetPath(parsed.pathname)){
+        legacyTrace({url:parsed.pathname.slice(0,60),ua:String(req.headers['user-agent']||'').slice(-90),major:(/Chrome\/(\d+)/.exec(String(req.headers['user-agent']||''))||[])[1]||null,legacy:legacyMode});
+      }
       const legacyAsset=legacyMode&&isAssetPath(parsed.pathname);
       // 页面的 boot 脚本是**内联**在 HTML 里的（真机 pair-app:50/639），只转外部资源不够。
       const legacyHtml=legacyMode&&isHtmlPath(parsed.pathname);
+      /**
+       * 老内核：把 Service Worker 换成立刻自注销的桩。
+       *
+       * 真机 2026-12-07：`pair-app:639` 这个行号在网关降级后的 343 行文档里根本不存在 ——
+       * 说明页面是 SW 从它自己的缓存里吐出来的旧 HTML，我们的降级根本没机会生效。
+       * 老内核不需要离线能力（本来也跑不动 DSH），给它一个自注销 SW 最省事。
+       */
+      if(legacyMode&&/\.sw\.js$/.test(parsed.pathname)){
+        const stub='self.addEventListener("install",function(){self.skipWaiting();});'+
+          'self.addEventListener("activate",function(e){e.waitUntil(self.registration.unregister());});';
+        const body=Buffer.from(stub,'utf8');
+        res.writeHead(200,{'content-type':'text/javascript; charset=utf-8','content-length':body.length,
+          'cache-control':'no-store','x-pal-legacy':'sw-stub'});
+        res.end(body);
+        legacyTrace({url:parsed.pathname,outcome:'sw-stub'});
+        return;
+      }
       // 旧内核请求 JS 时要求上游别压缩：否则拿到的是 gzip 字节，转译只能放弃。
       const requestHeaders=upstreamHeaders(req);
       if(legacyAsset||legacyHtml)requestHeaders['accept-encoding']='identity';
@@ -407,6 +439,10 @@ export function createGateway({publicOrigin,getTargetPort,getDirectEntries,getTu
         }
         // 旧 WebView：把 JS 降到 Chrome 79 能解析的语法再吐给手机。
         // 这一段必须放在通用透传之前，并且**失败就原样透传**（绝不吐坏 body）。
+        if(legacyMode&&/javascript/i.test(String(reply.headers['content-type']||''))){
+          legacyTrace({url:parsed.pathname,status:reply.statusCode,encoding:reply.headers['content-encoding']||null,
+            asset:legacyAsset,type:String(reply.headers['content-type']).slice(0,40)});
+        }
         if(legacyAsset&&reply.statusCode===200&&!reply.headers['content-encoding']&&/javascript/i.test(String(reply.headers['content-type']))){
           const parts=[];let bytes=0;let overflow=false;
           reply.on('data',chunk=>{
@@ -426,6 +462,7 @@ export function createGateway({publicOrigin,getTargetPort,getDirectEntries,getTu
               // 诊断头：手机上用 logcat/抓包都能确认走的是兼容层
               headers['x-pal-legacy']=code?'downleveled':(overflow?'skipped-large':'passthrough');
               if(code)legacyStats.js++;else legacyStats.jsPass++;
+              legacyTrace({url:parsed.pathname.slice(0,80),outcome:code?'downleveled':'passthrough',reason:code?null:lastDownlevelError(),bytes:body.length});
               statistics.responseBytes+=body.length;meter.responseBytes+=body.length;
               res.writeHead(200,{...headers,'content-length':body.length});
               res.end(body);
@@ -450,6 +487,7 @@ export function createGateway({publicOrigin,getTargetPort,getDirectEntries,getTu
               delete headers.etag;delete headers['content-length'];
               headers['cache-control']='no-store';
               headers['x-pal-legacy']=html?'html-downleveled':'html-passthrough';
+              legacyTrace({url:parsed.pathname.slice(0,40),outcome:html?'html-downleveled':'html-passthrough',lines:(body.toString('utf8').match(/\\n/g)||[]).length,bytes:body.length});
               if(html)legacyStats.html++;else legacyStats.htmlPass++;
               statistics.responseBytes+=body.length;meter.responseBytes+=body.length;
               res.writeHead(200,{...headers,'content-length':body.length});

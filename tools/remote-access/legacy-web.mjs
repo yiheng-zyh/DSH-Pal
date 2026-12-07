@@ -27,6 +27,9 @@ const PLUGIN_PATTERN = /^\/plugins\//;
 let esbuild = null;
 let esbuildState = 'unknown'; // unknown | ready | missing
 let warned = false;
+/** 最近一次转译失败原因（诊断用，成功后清空）。 */
+let lastError = '';
+export function lastDownlevelError(){return lastError;}
 const cache = new Map();       // key -> {code, savedAt}
 
 /** 从 UA 里取 Chrome 主版本；取不到返回 0（视为未知，不做转译）。 */
@@ -104,6 +107,7 @@ export async function downlevel(source, { target = `chrome${LEGACY_MAX_MAJOR}` }
     }
     return result.code;
   } catch (error) {
+    lastError = String(error?.message || error).slice(0, 200);
     if (!warned) {
       warned = true;
       // 只提醒一次：同一种失败会在每次加载时重复出现，刷屏没有意义。
