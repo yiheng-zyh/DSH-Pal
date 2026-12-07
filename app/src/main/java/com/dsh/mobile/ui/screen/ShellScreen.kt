@@ -441,6 +441,29 @@ fun ShellScreen(
 
     LaunchedEffect(pageLoaded) { onLoadingChanged(!pageLoaded) }
 
+    // 系统 WebView 过低时的覆盖提醒：此时页面多半是白屏，必须压在界面上方并给两条出路。
+    // 同一个版本只提醒一次（SettingsStore 记住已关闭的版本），升级/降级后重新提醒。
+    val promptContext = androidx.compose.ui.platform.LocalContext.current
+    var webViewPromptOpen by remember { androidx.compose.runtime.mutableStateOf(false) }
+    var webViewPromptInfo by remember {
+        androidx.compose.runtime.mutableStateOf<com.dsh.mobile.core.WebViewUpdate.Info?>(null)
+    }
+    LaunchedEffect(Unit) {
+        val info = com.dsh.mobile.core.WebViewUpdate.info(promptContext) ?: return@LaunchedEffect
+        webViewPromptInfo = info
+        if (info.outdated && settings.webViewPromptDismissedVersion != info.versionName) {
+            webViewPromptOpen = true
+        }
+    }
+    if (webViewPromptOpen && webViewPromptInfo != null) {
+        WebViewTooOldDialog(
+            settings = settings,
+            info = webViewPromptInfo!!,
+            onReload = { webViewRef?.let { com.dsh.mobile.ui.web.reloadPairedPage(it) } },
+            onDismiss = { webViewPromptOpen = false },
+        )
+    }
+
     // Back inside the web app: walk its own history before letting the system
     // finish the Activity. Without this, one back press from a nested DSH view
     // drops the user straight out of the app.

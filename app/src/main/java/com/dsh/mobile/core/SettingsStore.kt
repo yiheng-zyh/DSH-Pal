@@ -80,6 +80,16 @@ class SettingsStore(context: Context) {
 
     data class WebCompatibility(val originalPage: Boolean = false, val pausedPlugins: Set<String> = emptySet())
 
+    /**
+     * 用户已经关掉「WebView 过低」提醒时，记下当时的版本号。
+     *
+     * 用意：同一个版本不要每次开 App 都弹窗；一旦版本变了（升级成功能用、或降级回旧版）
+     * 就重新提醒一次 —— 否则用户会以为「点了退出就永远不再提示」。
+     */
+    var webViewPromptDismissedVersion: String
+        get() = prefs.getString("${prefix}webview_prompt_dismissed", "").orEmpty()
+        set(value) { prefs.edit().putString("${prefix}webview_prompt_dismissed", value).apply() }
+
     fun webCompatibility(url: String): WebCompatibility {
         val origin = ConnectionAddress.origin(url) ?: return WebCompatibility()
         val key = "${prefix}web_compat_$origin"
