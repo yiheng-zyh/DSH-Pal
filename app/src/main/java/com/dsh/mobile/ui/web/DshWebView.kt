@@ -112,6 +112,21 @@ fun DshWebView(
                 cacheMode = WebSettings.LOAD_DEFAULT
                 userAgentString = "$userAgentString DshMobileShell/1.0"
             }
+            /**
+             * 老内核（Chrome ≤ 79）：清一次 HTTP 缓存。
+             *
+             * 那些设备在兼容层上线前加载失败，但**失败前拿到的原始 JS 已经进了 WebView 的
+             * HTTP 缓存**；之后网关即使把 JS 降级编译（cache-control: no-store 只对新响应
+             * 生效），页面仍会从缓存里读到带 `?.` 的原件，继续白屏。
+             * 这里每个进程启动清一次，代价是一次冷启动重新下载前端资源。
+             */
+            if (com.dsh.mobile.core.StaticResourceCache.legacyEngine(
+                    android.webkit.WebSettings.getDefaultUserAgent(context)
+                )
+            ) {
+                clearCache(true)
+                com.dsh.mobile.core.RunLog.info("WebView", "legacy engine: cleared HTTP cache for JS compat layer")
+            }
             isVerticalScrollBarEnabled = false
             overScrollMode = WebView.OVER_SCROLL_NEVER
             setBackgroundColor(android.graphics.Color.parseColor("#FF15161A"))

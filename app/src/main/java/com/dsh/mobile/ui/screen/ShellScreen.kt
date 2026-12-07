@@ -502,7 +502,7 @@ fun ShellScreen(
             }
 
             override fun onPageError(message: String) {
-                if (!pageLoaded) loadError = "页面运行出错，可打开设置查看日志"
+                if (!pageLoaded) loadError = pageErrorText(message, webViewRef?.context)
             }
 
             override fun onNetwork(online: Boolean) {
@@ -1096,3 +1096,15 @@ private fun viewUrlForLog(raw: String): String = runCatching {
         else -> "$scheme://$host$path"
     }
 }.getOrDefault("-")
+
+
+/**
+ * 把页面报错翻成用户能行动的一句话。
+ * WebView 主版本从系统 UA 里取；取不到（context 为空/UA 无版本）按 0 = 未知，
+ * 不会误报「版本过低」。
+ */
+private fun pageErrorText(message: String, context: android.content.Context?): String {
+    val ua = context?.let { runCatching { android.webkit.WebSettings.getDefaultUserAgent(it) }.getOrNull() }.orEmpty()
+    val major = com.dsh.mobile.core.PageErrorText.chromeMajor(ua)
+    return com.dsh.mobile.core.PageErrorText.forMessage(message, major)
+}

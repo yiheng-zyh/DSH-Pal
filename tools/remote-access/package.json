@@ -1,15 +1,16 @@
-{
-  "name": "dsh-pal-remote-access",
-  "private": true,
-  "type": "module",
-  "engines": {
-    "node": ">=22"
-  },
-  "dependencies": {
-    "qrcode": "1.5.4",
-    "yaml": "2.9.1"
-  },
-  "scripts": {
-    "test": "node --test test-*.mjs"
-  }
+﻿{
+    "name":  "dsh-pal-remote-access",
+    "private":  true,
+    "type":  "module",
+    "engines":  {
+                    "node":  "\u003e=22"
+                },
+    "dependencies":  {
+                         "qrcode":  "1.5.4",
+                         "yaml":  "2.9.1",
+                         "esbuild":  "0.28.2"
+                     },
+    "scripts":  {
+                    "test":  "node --test test-*.mjs"
+                }
 }

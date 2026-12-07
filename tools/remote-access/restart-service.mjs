@@ -659,7 +659,20 @@ export function createRestartService({directory,getTargetPort,findDshPort,log=()
         if(platform==='win32')void ensureWindowVisible(port,log).catch(()=>{});
       }
       const seconds=((Date.now()-run.startedAt)/1000).toFixed(1);
-      emit(run,'done',`重启完成，用时 ${seconds} 秒`);
+      await emit(run,'done',`重启完成，用时 ${seconds} 秒`);
+      /**
+       * 容器模式下重启完要**自己退出**，让 Docker 把网关重新挂到新网络命名空间。
+       *
+       * 原因：网关与 DSH 共享 netns（`network_mode: container:<DSH>`）。DSH 容器一重建，
+       * 旧 netns 就没人用了 —— 网关进程还活着，但网络彻底失效（监听还在，却连不到新的 DSH）。
+       * 退出后由 `restart: unless-stopped` 重新创建容器，Docker 会按容器名重新解析
+       * `container:<DSH>`，从而挂到新实例的 netns 上。
+       * 延迟 2 秒是为了让 `done` 这条 SSE 先送到手机。
+       */
+      if(effectiveMode==='docker'&&process.env.PAL_EXIT_AFTER_RESTART==='1'){
+        log('restart: 重启完成，2 秒后退出进程以便 Docker 重新挂载网络命名空间');
+        setTimeout(()=>process.exit(0),2000);
+      }
     }catch(error){
       emit(run,'failed',String(error?.message||error));
     }finally{

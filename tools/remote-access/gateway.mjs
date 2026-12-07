@@ -8,6 +8,7 @@ import {origin,port} from './config.mjs';
 import {egoEventsOnly} from './ego-events.mjs';
 import {fileMetadataTransform} from './file-metadata.mjs';
 import {sessionFileEventsTransform} from './session-file-events.mjs';
+import {legacyClient,forcedLegacy,isAssetPath,isHtmlPath,downlevel,downlevelHtml} from './legacy-web.mjs';
 import {canRecoverLanding,unavailableLanding} from './unavailable.mjs';
 
 /**
@@ -117,6 +118,7 @@ export function createGateway({publicOrigin,getTargetPort,getDirectEntries,getTu
     if(p.startsWith('/assets/'))return 'assets';
     return 'other';
   }
+  const legacyStats={html:0,js:0,htmlPass:0,jsPass:0};
   const statistics={requests:0,completed:0,active:0,failed:0,cancelled:0,responseBytes:0,remoteResponses:0,remoteErrors:0,upgrades:0,webSocketAccepted:0,taskMuxAccepted:0,upgradeClientBytes:0,directRequests:0};
   function allowed(req,upgrade=false){
     const hostHeader=req.headers.host;
@@ -309,7 +311,16 @@ export function createGateway({publicOrigin,getTargetPort,getDirectEntries,getTu
       // 而不是只看得到「已收到业务响应」却不知道外部通道其实没工作。
       // 只改写这一个 JSON 响应，其余请求照旧透传，不影响 DSH 自身协议。
       const injectDiagnostics=parsed.pathname==='/api/pair/status'&&req.method!=='HEAD';
-      const upstream=http.request({host:'127.0.0.1',port:localPort,path:performance||eventBudget||fileMetadata||fileEvents?parsed.pathname+parsed.search:req.url,method:req.method,headers:upstreamHeaders(req),agent},reply=>{
+      // 旧 WebView（Chrome <= 79）拿到的 JS 要先降级编译，否则 ?. / ?? 直接解析失败（白屏）。
+      // 只对前端资源与插件包生效；新内核完全走原路径。
+      const legacyMode=legacyClient(req)||forcedLegacy(req);
+      const legacyAsset=legacyMode&&isAssetPath(parsed.pathname);
+      // 页面的 boot 脚本是**内联**在 HTML 里的（真机 pair-app:50/639），只转外部资源不够。
+      const legacyHtml=legacyMode&&isHtmlPath(parsed.pathname);
+      // 旧内核请求 JS 时要求上游别压缩：否则拿到的是 gzip 字节，转译只能放弃。
+      const requestHeaders=upstreamHeaders(req);
+      if(legacyAsset||legacyHtml)requestHeaders['accept-encoding']='identity';
+      const upstream=http.request({host:'127.0.0.1',port:localPort,path:performance||eventBudget||fileMetadata||fileEvents?parsed.pathname+parsed.search:req.url,method:req.method,headers:requestHeaders,agent},reply=>{
         if(pathname(req.url)?.startsWith('/remote/')){
           statistics.remoteResponses++;if(reply.statusCode>=400)statistics.remoteErrors++;
         }
@@ -363,7 +374,7 @@ export function createGateway({publicOrigin,getTargetPort,getDirectEntries,getTu
                   publicOk:tunnelSnapshot().publicOk??null,
                   publicDetail:String(tunnelSnapshot().publicDetail||''),
                 };
-                value.gateway={requests:statistics.requests,directRequests:statistics.directRequests};
+                value.gateway={requests:statistics.requests,directRequests:statistics.directRequests,legacy:legacyStats};
                 // 通道清单：让 App 知道"还有哪些入口可用、各自什么状态"，
                 // 才能在当前通道挂掉时自动换路。
                 //
@@ -392,6 +403,60 @@ export function createGateway({publicOrigin,getTargetPort,getDirectEntries,getTu
           const metadata=fileEvents?sessionFileEventsTransform():fileMetadataTransform();
           metadata.on('data',chunk=>{statistics.responseBytes+=chunk.length;meter.responseBytes+=chunk.length;});
           pipeline(reply,metadata,res,()=>{});
+          return;
+        }
+        // 旧 WebView：把 JS 降到 Chrome 79 能解析的语法再吐给手机。
+        // 这一段必须放在通用透传之前，并且**失败就原样透传**（绝不吐坏 body）。
+        if(legacyAsset&&reply.statusCode===200&&!reply.headers['content-encoding']&&/javascript/i.test(String(reply.headers['content-type']))){
+          const parts=[];let bytes=0;let overflow=false;
+          reply.on('data',chunk=>{
+            bytes+=chunk.length;
+            if(bytes>12*1024*1024){overflow=true;return;}
+            parts.push(chunk);
+          });
+          reply.on('end',()=>{
+            if(res.destroyed)return;
+            const raw=Buffer.concat(parts);
+            downlevel(raw.toString('utf8')).then(code=>{
+              const body=code?Buffer.from(code,'utf8'):raw;
+              const headers=stripHop(reply.headers);
+              delete headers.etag;/*** 内容按需改写，强校验会让缓存命中错版本 */
+              delete headers['content-length'];
+              headers['cache-control']='no-store';
+              // 诊断头：手机上用 logcat/抓包都能确认走的是兼容层
+              headers['x-pal-legacy']=code?'downleveled':(overflow?'skipped-large':'passthrough');
+              if(code)legacyStats.js++;else legacyStats.jsPass++;
+              statistics.responseBytes+=body.length;meter.responseBytes+=body.length;
+              res.writeHead(200,{...headers,'content-length':body.length});
+              res.end(body);
+            }).catch(()=>{
+              const headers=stripHop(reply.headers);
+              res.writeHead(200,headers);res.end(raw);
+            });
+          });
+          reply.on('error',()=>res.destroy());
+          return;
+        }
+        // 旧 WebView：HTML 里的**内联脚本**也要降级（页面 boot 脚本就在 HTML 里）。
+        if(legacyHtml&&reply.statusCode===200&&!reply.headers['content-encoding']&&/text\/html/i.test(String(reply.headers['content-type']))){
+          const parts=[];let bytes=0;
+          reply.on('data',chunk=>{bytes+=chunk.length;if(bytes<=4*1024*1024)parts.push(chunk);});
+          reply.on('end',()=>{
+            if(res.destroyed)return;
+            const raw=Buffer.concat(parts);
+            downlevelHtml(raw.toString('utf8')).then(html=>{
+              const body=html?Buffer.from(html,'utf8'):raw;
+              const headers=stripHop(reply.headers);
+              delete headers.etag;delete headers['content-length'];
+              headers['cache-control']='no-store';
+              headers['x-pal-legacy']=html?'html-downleveled':'html-passthrough';
+              if(html)legacyStats.html++;else legacyStats.htmlPass++;
+              statistics.responseBytes+=body.length;meter.responseBytes+=body.length;
+              res.writeHead(200,{...headers,'content-length':body.length});
+              res.end(body);
+            }).catch(()=>{const headers=stripHop(reply.headers);res.writeHead(200,headers);res.end(raw);});
+          });
+          reply.on('error',()=>res.destroy());
           return;
         }
         // Preserve status, body, compression, cookies, CSP, cache policy and response length.

@@ -60,12 +60,27 @@ class StaticResourceCache(
                 name.length<=240 && ".." !in name && name.matches(Regex("@?[A-Za-z0-9_-]+(?:/[A-Za-z0-9_.-]+)+\\.(?:m?js|css)"))
             }
         }
+        /**
+         * 老内核（Chrome ≤ 79）判定。
+         *
+         * 老内核拿到的 JS 是网关「按需降级编译」后的版本，但它和原始版本同名同路径。
+         * 一旦客户端把**原始字节**缓存住，之后无论网关怎么转，页面都会继续白屏 ——
+         * 真机 2026-12-07 就是这样：网关已经在转，手机上仍然是 SyntaxError: Unexpected token。
+         */
+        fun legacyEngine(userAgent: String): Boolean {
+            val major = Regex("Chrome/(\\d+)").find(userAgent)?.groupValues?.get(1)?.toIntOrNull() ?: return false
+            return major <= 79
+        }
+
         fun eligible(origin: String, url: String, method: String, mainFrame: Boolean, headers: Map<String, String>): Boolean {
             // Check before HttpUrl canonicalises encoded dot segments.
             if ('%' in url.substringBefore('?') || '\\' in url) return false
             val base = origin.toHttpUrlOrNull() ?: return false
             val target = url.toHttpUrlOrNull() ?: return false
             if (method != "GET" || mainFrame || target.username.isNotEmpty() || target.password.isNotEmpty()) return false
+            // 老内核不缓存 JS：它拿的是降级版，缓存住原始字节会让页面永远白屏（真机踩过）。
+            val userAgent = headers.entries.firstOrNull { it.key.equals("User-Agent", true) }?.value.orEmpty()
+            if (legacyEngine(userAgent) && target.encodedPath.lowercase().let { it.endsWith(".js") || it.endsWith(".mjs") }) return false
             if (base.scheme != target.scheme || base.host != target.host || base.port != target.port) return false
             if (headers.keys.any { it.equals("Range", true) }) return false
             if(isVersionedPluginBundle(url))return true
