@@ -15,6 +15,9 @@
  *   - **不碰压缩字节**：上游若仍回了 gzip，直接透传（宁可不转，也不产出坏 body）。
  */
 
+import fsSync from 'node:fs';
+import path from 'node:path';
+
 const LEGACY_MAX_MAJOR = 79;          // Chrome <= 79 需要降级（80 起支持 ?. / ??）
 const CACHE_MAX_ENTRIES = 24;
 const MAX_TRANSFORM_BYTES = 12 * 1024 * 1024;
@@ -39,10 +42,28 @@ export function chromeMajor(req) {
   return match ? Number(match[1]) : 0;
 }
 
-/** 这个请求是不是来自需要降级的老内核。 */
+/**
+ * 这个请求是不是来自需要降级的老内核。
+ *
+ * 另有一个**调试用强制开关**：数据目录里存在 `force-legacy` 文件时，所有请求都按老内核处理。
+ * 这样能在新引擎上验证「降级后的代码能否正常跑」—— 只改 UA 做不到：UA 只影响网关的判断，
+ * 改不了浏览器本身支持哪些语法与 API。
+ */
 export function legacyClient(req) {
+  if (forceLegacy()) return true;
   const major = chromeMajor(req);
   return major > 0 && major <= LEGACY_MAX_MAJOR;
+}
+
+/** <数据目录>/force-legacy 存在即强制降级（调试用，删掉文件即恢复）。 */
+export function forceLegacy() {
+  try {
+    const base = process.env.LOCALAPPDATA;
+    if (!base) return false;
+    return fsSync.existsSync(path.join(base, 'DSHPal', 'remote-access', 'force-legacy'));
+  } catch {
+    return false;
+  }
 }
 
 export function isAssetPath(pathname) {
