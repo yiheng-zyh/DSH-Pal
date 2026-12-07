@@ -80,21 +80,46 @@ object WebViewUpdate {
         runCatching { context.packageManager.getPackageInfo(packageName, 0) }.isSuccess
 
     /**
-     * 官方更新入口。优先 Play 商店深链，没有商店时退回商店网页。
-     * 两个都构造失败才返回 null（理论上不会）。
+     * 打开官方更新渠道。**只返回一定能打开的目标**。
+     *
+     * 2026-12-07 真机实测（LG V500N / Android 10）：
+     *  - `market://details?id=…` 不加 `setPackage` 会弹**选择器**（ResolverActivity），
+     *    用户可能点进浏览器；
+     *  - `https://play.google.com/…` 在国內基本是白页（而且最终也是交给 Play 商店）；
+     *  - `package:…` 的系统「应用信息」页零网络、一定能开。
+     * 所以顺序是：商店（显式指定包名，免选择器）→ 应用信息页。不再给网页链接。
      */
     fun updateIntent(context: Context, packageName: String): Intent? {
         if (packageName.isBlank()) return null
         if (installed(context, PLAY_PACKAGE)) {
             val market = Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=$packageName"))
+                .setPackage(PLAY_PACKAGE)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            if (runCatching { context.packageManager.queryIntentActivities(market, 0) }.map { it.isNotEmpty() }.getOrDefault(false)) {
-                return market
-            }
+            if (resolvable(context, market)) return market
         }
-        return Intent(Intent.ACTION_VIEW, Uri.parse("https://play.google.com/store/apps/details?id=$packageName"))
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return appInfoIntent(context, packageName)
     }
+
+    /** 系统「应用信息」页：任何设备都能打开，用户可在这里看到版本与系统商店入口。 */
+    fun appInfoIntent(context: Context, packageName: String): Intent? {
+        if (packageName.isBlank()) return null
+        val intent = Intent(
+            android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.parse("package:$packageName"),
+        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return if (resolvable(context, intent)) intent else null
+    }
+
+    private fun resolvable(context: Context, intent: Intent): Boolean =
+        runCatching { context.packageManager.queryIntentActivities(intent, 0).isNotEmpty() }.getOrDefault(false)
+
+    /** 这个入口是商店还是应用信息页（界面据此换文案）。纯函数，便于单测。 */
+    /**
+     * 这个入口是商店还是应用信息页（界面据此换文案）。
+     * 只吃 scheme 而不是 Intent：JVM 单测里 android.jar 的 Intent 是空壳，能吃字符串才测得动。
+     */
+    fun jumpsToStore(scheme: String?): Boolean =
+        scheme == "market"
 
     /** 版本是否已经比 [before] 更新（用于「用户装完回来」的判断）。 */
     fun upgraded(before: Info?, now: Info?): Boolean {

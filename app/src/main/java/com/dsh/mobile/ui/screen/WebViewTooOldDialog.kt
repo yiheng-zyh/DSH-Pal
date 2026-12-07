@@ -147,31 +147,45 @@ fun WebViewTooOldDialog(
                         modifier = Modifier.weight(1f),
                     ) { Text(if (waiting) "先不升级" else "退出", fontSize = 14.sp) }
 
+                    // 跳转目标按「一定能打开」排序：商店（显式包名）→ 系统应用信息页。
+                    // 文案必须跟着实际目标走，绝不能出现点了没反应的按钮。
+                    val jumpIntent = remember(info.packageName) {
+                        if (info.packageName.isBlank()) null
+                        else WebViewUpdate.updateIntent(context, info.packageName)
+                    }
+                    val toStore = WebViewUpdate.jumpsToStore(jumpIntent?.data?.scheme)
                     Button(
                         onClick = {
-                            if (!info.updatable) {
-                                // 没有商店就不给假入口：如实说明，并把诊断信息摊给用户。
+                            if (jumpIntent == null) {
+                                note = "这台设备没有可用的更新入口，请把这个版本号发给开发者。"
+                                return@Button
+                            }
+                            runCatching { context.startActivity(jumpIntent) }
+                            if (!toStore) {
+                                // 打开的是系统「应用信息」页：那里没有安装进度可等，
+                                // 所以不进入等待态，只解释一句怎么升级。
                                 note = if (info.systemApp) {
-                                    "这台机型的 WebView 由系统提供、且没有应用商店，无法单独安装新版本。" +
-                                        "可尝试系统更新，或换一台 WebView ≥ ${WebViewUpdate.REQUIRED_MAJOR} 的设备。"
+                                    "这台机型的 WebView 由系统提供（且没有可用的应用商店），" +
+                                        "通常要随系统更新才能升级；在「应用信息」里可看到版本与系统商店入口。"
                                 } else {
-                                    "没有找到可用的官方更新渠道。"
+                                    "已打开「应用信息」页，可在其中查看版本或走系统商店更新。"
                                 }
                                 return@Button
                             }
-                            val intent = WebViewUpdate.updateIntent(context, info.packageName)
-                            if (intent == null) {
-                                note = "没有找到可用的官方更新渠道。"
-                                return@Button
-                            }
-                            runCatching { context.startActivity(intent) }
                             waiting = true
                             note = null
                         },
                         enabled = true,
                         modifier = Modifier.weight(1f),
                     ) {
-                        Text(if (info.updatable) "去升级" else "无法自动升级", fontSize = 14.sp)
+                        Text(
+                            when {
+                                toStore -> "去商店更新"
+                                jumpIntent != null -> "查看应用信息"
+                                else -> "无可用更新入口"
+                            },
+                            fontSize = 14.sp,
+                        )
                     }
                 }
             }

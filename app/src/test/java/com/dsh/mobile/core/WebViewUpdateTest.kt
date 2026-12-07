@@ -9,8 +9,8 @@ import org.junit.Test
  * WebView 体检与「去更新」的判定。
  *
  * 这里的每条断言都对应一个真实用户处境：老机型没商店、有商店但版本过低、
- * 已经够新不该再弹提示。做错任何一条，用户要么被推去一个点不动的按钮，
- * 要么一直看不到「该更新」的提示。
+ * 已经够新不该再弹提示、以及「点了跳转到底会开什么」。做错任何一条，
+ * 用户要么被推去一个点不动的按钮，要么落进浏览器看白页。
  */
 class WebViewUpdateTest {
     private fun info(major: Int, play: Boolean = true, system: Boolean = true, version: String = "$major.0.0.0") =
@@ -25,7 +25,7 @@ class WebViewUpdateTest {
 
     @Test
     fun `unknown version is not treated as outdated`() {
-        // 读不到版本时不能报「过低」：那会把正常设备吓一跳，还没法自证。
+        // 读不到版本时不能报「过低」：那会把正常设备吓一跳，而且用户无法自证。
         assertFalse(info(0).outdated)
     }
 
@@ -67,5 +67,15 @@ class WebViewUpdateTest {
     fun `required major matches the js syntax boundary used elsewhere`() {
         assertEquals(80, WebViewUpdate.REQUIRED_MAJOR)
         assertEquals(79, PageErrorText.LEGACY_MAX_MAJOR)
+    }
+
+    @Test
+    fun `store jump is detected by scheme`() {
+        // 2026-12-07 真机：不带 setPackage 的 market:// 会弹选择器，用户可能落进浏览器；
+        // 网页版 play.google.com 在国內是白页。现在入口只有两种 scheme：
+        // market（商店）或 package（系统应用信息页）。
+        assertTrue(WebViewUpdate.jumpsToStore("market"))
+        assertFalse(WebViewUpdate.jumpsToStore("package"))
+        assertFalse(WebViewUpdate.jumpsToStore(null))
     }
 }

@@ -232,16 +232,22 @@ private fun WebViewUpdateCard(webView: WebView?) {
             note?.let { SettingsHint(it) }
         }
         val packageName = info?.packageName.orEmpty()
-        if (info?.updatable == true && !updating) {
+        // 入口目标必须是「一定能打开」的：商店（显式 com.android.vending）→ 系统应用信息页。
+        // 2026-12-07 真机实测：不带 setPackage 的 market:// 会弹选择器，网页版在国內是白页。
+        val jumpIntent = remember(packageName) {
+            if (packageName.isBlank()) null
+            else com.dsh.mobile.core.WebViewUpdate.updateIntent(context, packageName)
+        }
+        val toStore = com.dsh.mobile.core.WebViewUpdate.jumpsToStore(jumpIntent?.data?.scheme)
+        if (jumpIntent != null && !updating) {
             SettingsDivider()
-            SettingsAction("打开官方商店更新", primary = false) {
-                val intent = com.dsh.mobile.core.WebViewUpdate.updateIntent(context, packageName)
-                if (intent == null) {
-                    note = "没有找到可用的官方更新渠道"
-                } else {
-                    runCatching { context.startActivity(intent) }
+            SettingsAction(if (toStore) "打开商店更新" else "查看应用信息", primary = false) {
+                runCatching { context.startActivity(jumpIntent) }
+                if (toStore) {
                     updating = true
                     note = null
+                } else {
+                    note = "已打开「应用信息」页：这里没有安装进度可等，可在其中查看版本或走系统商店更新"
                 }
             }
         }
