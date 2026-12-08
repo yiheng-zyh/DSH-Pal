@@ -1,0 +1,4 @@
+# 网关自更新的校验依据是文件 sha256。行尾转换会让 checkout 后的字节与 version.json 不符，
+# 导致每次检查都判定『有更新』并反复下载。工具目录强制 LF。
+tools/remote-access/** text eol=lf
+

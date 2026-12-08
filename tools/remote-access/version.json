@@ -1,8 +1,8 @@
 {
   "tool": "dsh-pal-remote-access",
   "version": "0.1.0",
-  "commit": "f5b9f04",
-  "builtAt": "2026-12-08T14:45:23.669Z",
+  "commit": "c07bde3",
+  "builtAt": "2026-12-08T14:49:05.741Z",
   "files": {
     "channel-plan.mjs": "4ce47aefed1c6bb772d064f9a56389828f89e2ce07257362424075c2fd7f92e8",
     "channel-switch.mjs": "839c6d1296ced5a85d30f4532cea5b9d1c82f6c594e0c84d820ae338cf8f14a4",
@@ -39,7 +39,7 @@
     "restart-service.mjs": "a10b53dfc796ad8c686c1134bf49614ff4dec85dec2e4a9c9ab459f59b175f81",
     "run-autostart-hidden.vbs": "5e22fe1db5bcb428c4f85e5d6d9234c247680ee0f29d94465f0cf631b23fb84d",
     "run-hidden.vbs": "e9b480f5d5886ed40c72e690e2ca913dd488bd502347f1526a22c34b65bb2bd4",
-    "run.mjs": "9990e96df4e219da325cb6951fb851ff1ef0028ba31d1b27ada0000e19c1ac0d",
+    "run.mjs": "cba3f39ad98e03d9b1053e02671f88cad1a22313ebc5083f3370d9324f77ade8",
     "sakura.mjs": "b84e56c05e8028c0fca11f9887210676f6871786e8371fd73b8832ddfd35ccad",
     "save-sakura-token.cmd": "5bd944b82d27654b6fe0fa2214e44193961a1659733bca98bc515e969ee7b023",
     "secure-store.mjs": "3cf793765bf8921062b86a0beeb5f71251bf18ba2088ff283a5135d7a98ff23a",

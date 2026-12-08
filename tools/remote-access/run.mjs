@@ -154,7 +154,9 @@ function restartSelf(){
 const controlHub={
   claims:pathname=>Boolean(restartService?.claims?.(pathname))||Boolean(updateService?.claims?.(pathname)),
   handle:(req,res,pathname)=>{
-    const service=[restartService,updateService].find(entry=>entry?.claims?.(pathname));
+    // **更新在前**：restartService 的 claims 是 `/pal-control` 整个前缀，
+    // 排在前面会把 `/pal-control/update/*` 也吃掉，表现是更新端点恒 404。
+    const service=[updateService,restartService].find(entry=>entry?.claims?.(pathname));
     return service?service.handle(req,res,pathname):undefined;
   },
   snapshot:()=>({...(restartService?.snapshot?.()??{}),update:updateService?.snapshot?.()??null}),
