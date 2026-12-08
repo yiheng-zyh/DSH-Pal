@@ -92,6 +92,12 @@ class MainActivity : ComponentActivity() {
         ensureNotificationPermission()
 
         setContent {
+            // 下载弹窗预览：只在调试包里、且显式带 extra 时进入。
+            // 需要它是因为弹窗要跑起来必须有"更高版本"的元数据，而版本号发版前冻结。
+            if (BuildConfig.DEBUG && intent?.getBooleanExtra("debug_download_preview", false) == true) {
+                com.dsh.mobile.ui.DebugDownloadPreviewScreen(onBack = { finish() })
+                return@setContent
+            }
             DshMobileApp(
                 settings = settings,
                 settingsRevision = settingsRevision,

@@ -91,13 +91,15 @@ fun UpdateDownloadDialog(
                         stage == DownloadStage.Downloading -> StepState.Active
                         stage == DownloadStage.Resolving -> StepState.Pending
                         stage == DownloadStage.Verifying || stage == DownloadStage.Ready -> StepState.Done
-                        stage == DownloadStage.Failed -> StepState.Failed
+                        // 失败了要标在**真正失败的那一步**：下载没走完就只标下载，
+                        // 不能连"校验"一起打叉 —— 那会让人以为校验没通过（现象与原因对不上）。
+                        stage == DownloadStage.Failed -> if (total > 0 && downloaded >= total) StepState.Done else StepState.Failed
                         else -> StepState.Pending
                     })
                     StepLine("校验 SHA-256", when {
                         stage == DownloadStage.Verifying -> StepState.Active
                         stage == DownloadStage.Ready -> StepState.Done
-                        stage == DownloadStage.Failed && downloaded > 0L -> StepState.Failed
+                        stage == DownloadStage.Failed -> if (total > 0 && downloaded >= total) StepState.Failed else StepState.Pending
                         else -> StepState.Pending
                     })
                     StepLine("就绪，可安装", if (stage == DownloadStage.Ready) StepState.Done else StepState.Pending)
