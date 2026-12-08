@@ -240,3 +240,60 @@ node verify-recovery-browser.mjs '<自己的验证产物目录>'
 更新已运行的电脑网关需要在合适时机重启该网关进程；隧道和手机连接会短暂重连。保留现有配置、凭据和配对，不需要卸载 App 或重新扫码。不要为了监控功能重启 DSH 主程序或终止任何模型进程。
 
 显卡兼容：使用DXGI枚举稳定LUID（专用容量含DedicatedVideoMemory与DedicatedSystemMemory），PDH按LUID匹配，独立保留同名及无活跃计数器的GPU。共享内存单列，不伪装成专用显存。`node --test tools/remote-access/test-performance-adapters.mjs` 在Windows验证集显/AMD/混合/同名适配器与计数器缺失的合成场景；不等同于AMD/Intel实体机验收。
+
+## 网关自更新（装一次，之后自动跟着发布走）
+
+以前更新电脑端只能重新下载整个工具目录、手动覆盖、再重启网关 —— 结果是「发布了很多新特性，用户手上还是旧版」。现在有三条路，**默认那条不需要用户做任何事**。
+
+### 它是怎么工作的
+
+1. **检查**：网关每 30 分钟（启动 90 秒后先来一次）用三个镜像并发读公开仓里的 `tools/remote-access/version.json`，谁先回谁赢。清单里除了版本号，还有**每个文件的 sha256**。
+2. **判断**：本地版本号更旧 → 有新版；版本号相同但 `commit` 不同（改了代码忘 bump 版本号）→ 也算有新版。
+3. **下载**：只下 sha256 不一样的文件，4 路并发，**每个文件下完立刻校验**；哈希不对就整次放弃，一个文件都不装。
+4. **替换**：先把旧文件备份到数据目录，再逐文件「写临时文件 → rename」（同一目录内 rename 是原子的，不会留下半截文件）。
+5. **重启**：`update-relaunch.mjs` 等旧进程真的退出、端口空出来，再用零窗口的 `run-autostart-hidden.vbs` 拉起新版本。手机上看到的就是几秒重连。
+6. **确认 / 回滚**：新版本启动成功的第一轮循环跑完后，删掉 `update-pending.json`。**如果新版本起不来**，下次启动时会读到这个标记，自动把备份整体还原 —— 用户拿到的是"还在跑的旧版本"，不是"打不开的网关"。
+
+时机约束：只在**没有活跃请求、且已静默 45 秒**时才替换并重启（替换本身不断连接，重启会）。刚检查到新版也不会立刻动手，至少等 1 分钟。
+
+### 数据与文件在哪
+
+| 位置 | 内容 |
+|---|---|
+| `%LOCALAPPDATA%\DSHPal\remote-access\update-state.json` | 当前阶段、本地/远端版本、上次错误 |
+| `%LOCALAPPDATA%\DSHPal\remote-access\update\backup\...` | 更新前备份（保留最近 2 份） |
+| `%LOCALAPPDATA%\DSHPal\remote-access\update\staging\...` | 下载暂存（成功后清掉） |
+| `%LOCALAPPDATA%\DSHPal\remote-access\update-pending.json` | 「已替换、等启动确认」，启动成功即删除 |
+| 工具目录 `version.json` | 本地版本清单（**不要手改**，发布时由 `make-version.mjs` 生成） |
+
+### 手动更新（想立刻装上）
+
+双击工具目录里的 **`update-gateway.cmd`**：先显示当前版本，按 `Y` 立即检查并更新，网关在跑就顺便重启。这个窗口是**你主动点的**，所以允许出现（后台路径仍然必须零窗口）。
+
+Linux / SSH：
+
+```bash
+node update-cli.mjs status     # 当前版本、有没有新版、上次结果
+node update-cli.mjs check      # 立刻检查
+node update-cli.mjs apply      # 立即更新（会自动重启网关）
+node update-cli.mjs rollback   # 新版起不来时退回上一个版本
+```
+
+### 出问题时怎么办
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| 一直"检查失败" | 三个镜像都不通（断网 / 被墙） | 稍后再试；或设 `PAL_UPDATE_MIRROR=<你的镜像URL>` 用自建/内网镜像 |
+| 提示 `git-worktree` 而没更新 | 工具目录在 git 工作区里（开发机装法） | 这是**故意**的保护：自动替换会弄脏未提交代码。改用源码同步，或 `node update-cli.mjs apply --force` 强制（会覆盖未提交改动） |
+| 更新后手机短时间连不上 | 网关正在重启 | 几秒到几十秒自动恢复，不用扫码、不用重装 App |
+| 新版起不来 | 被 `update-pending.json` 捕获 | 自动回滚，日志在 `gateway-autostart.log`；也可 `node update-cli.mjs rollback` |
+| 更新成功但功能没变 | 只在电脑端重启后才生效 | `update-relaunch.mjs` 会自动做；手动跑的话退出再启动一次网关 |
+
+### 发布者（自己）要注意
+
+发版前在工具目录执行 **`node make-version.mjs`**（或 `--bump` 自动 patch+1），把 `version.json` 一起提交。忘了跑**不会弄坏用户**（清单旧 = 不更新），但这次发布就送不出去。
+
+- `version.json` 只收录运行需要的文件（`*.mjs` 除测试/校验脚本、`*.ps1`、`*.vbs`、`*.cs`、`*.cmd`、`package.json`），文档与测试不进包。
+- 清单里的文件名必须是**裸文件名**（带路径分隔符的会被整份清单判为非法），这是防路径穿越的硬约束。
+- 改了 `package.json` 的依赖时，更新会标记 `depsChanged`，但**不会**自动 `npm install` —— 依赖由人决定。
+

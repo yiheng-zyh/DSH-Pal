@@ -72,6 +72,32 @@ export function publishedOrigin(config) {
   return config?.customOrigin || config?.publicOrigin;
 }
 
+/**
+ * 自更新段（可选）。缺省时等同于「自动检查、空闲自动应用」—— 用户不在这台电脑前
+ * 的时候也必须能收到新版本，否则新特性永远送不到（这是它存在的原因）。
+ *
+ * 为什么只暴露两个开关：
+ *   autoApply      —— 关掉它 = 只提示不自动重启（给「隧道不能断」的用户）
+ *   checkIntervalMinutes —— 检查频率；0 = 关闭检查
+ * 别的都写死在代码里：更新源、文件白名单、回滚策略都不该由配置改 ——
+ * 一个手写错的配置就能把「自动更新」变成「自动删文件」。
+ */
+export function updateSection(value,name='update'){
+  if(value===undefined||value===null)return undefined;
+  if(typeof value!=='object'||Array.isArray(value))throw Error(`${name} must be an object`);
+  const out={};
+  if(value.autoApply!==undefined){
+    if(typeof value.autoApply!=='boolean')throw Error(`${name}.autoApply must be a boolean`);
+    out.autoApply=value.autoApply;
+  }
+  if(value.checkIntervalMinutes!==undefined){
+    const n=value.checkIntervalMinutes;
+    if(!Number.isInteger(n)||n<0||n>1440)throw Error(`${name}.checkIntervalMinutes must be an integer in 0..1440`);
+    out.checkIntervalMinutes=n;
+  }
+  return out;
+}
+
 export function validateConfig(raw){
   if(!raw||raw.version!==1)throw Error('Expected remote-access configuration version 1');
   const value={version:1,publicOrigin:origin(raw.publicOrigin),gatewayPort:port(raw.gatewayPort??18772,'gatewayPort')};
@@ -87,6 +113,8 @@ export function validateConfig(raw){
   }
   const directConfig=direct(raw.direct);
   if(directConfig!==undefined)value.direct=directConfig;
+  const updateConfig=updateSection(raw.update);
+  if(updateConfig!==undefined)value.update=updateConfig;
   if(raw.provider==='sakura'){
     if(typeof raw.frpcPath!=='string'||!raw.frpcPath.trim())throw Error('frpcPath is required');
     if(typeof raw.frpcSha256!=='string'||!/^[a-f0-9]{64}$/i.test(raw.frpcSha256))throw Error('frpcSha256 is required');

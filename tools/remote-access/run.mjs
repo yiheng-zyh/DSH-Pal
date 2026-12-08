@@ -13,7 +13,47 @@ import {writeGatewayState} from './state.mjs';
 import {createNodeProber, REFRESH_INTERVAL_MS} from './nodes.mjs';
 import {createLocalPanel} from './local-panel.mjs';
 import {createRestartService} from './restart-service.mjs';
+import {createUpdateService} from './update-service.mjs';
+import {TOOL_ROOT} from './update-check.mjs';
+import {rollbackPendingUpdate} from './update-apply.mjs';
 import {openSakura, switchTunnelNode, requestTunnelRestart, consumeRestartRequest, OWNED_PREFIX} from './node-switch.mjs';
+
+/**
+ * 启动期异常接管。
+ *
+ * 为什么需要：自更新换完文件就退出，新进程可能**起不来**（语法错、平台差异、
+ * 依赖缺失）。若照默认行为直接崩溃，watchdog 每 5 分钟拉起一次、每次都崩，
+ * 用户得到的是一个永远起不来的网关 —— 那比不更新糟得多。
+ * 所以启动阶段出异常时：先把上一个版本的备份整体还原，再退出等重启。
+ *
+ * 为什么只在启动期接管：`uncaughtException`/`unhandledRejection` 一旦常驻，
+ * 会让运行期真正的 bug 变成"静默失效"。第一轮 update() 跑完就摘掉这两个
+ * 监听器，恢复 Node 的默认行为（崩溃 → watchdog 拉起），日志照常留证。
+ */
+let booting = true;
+let startupHandled = false;
+async function onStartupFailure(error) {
+  if (startupHandled) return;
+  startupHandled = true;
+  const message = String(error?.message ?? error);
+  console.error(`gateway startup failed: ${message}`);
+  if (booting) {
+    try {
+      const result = await rollbackPendingUpdate({ directory: dataDirectory(), codeDir: TOOL_ROOT });
+      if (result.ok) console.log(`update: 已回滚到 ${result.rolledBackTo ?? '上一个版本'}，退出等待重启`);
+    } catch (rollbackError) {
+      console.error(`update: 回滚失败 ${String(rollbackError?.message ?? rollbackError)}`);
+    }
+  }
+  // 等日志落地再退出：watchdog 只认"端口不监听"，不读日志。
+  setTimeout(() => process.exit(1), 200);
+}
+function releaseStartupHandlers() {
+  process.off('uncaughtException', onStartupFailure);
+  process.off('unhandledRejection', onStartupFailure);
+}
+process.on('uncaughtException', onStartupFailure);
+process.on('unhandledRejection', onStartupFailure);
 
 const directory=dataDirectory();
 const config=validateConfig(JSON.parse(await fs.readFile(path.join(directory,'config.json'),'utf8')));
@@ -64,6 +104,61 @@ let sakuraClient=null;
  * PAL_RESTART_DRYRUN=1 时走演模式（不碰任何真实进程），专供 App 端联调 UI。
  */
 let restartService=null;
+/**
+ * 自更新服务（检查/下载/替换/回滚）。用 let + 闭包延迟读，原因同上面 restartService：
+ * createGateway 求值时它还不存在（TDZ）。
+ *
+ * autoApply 默认开：用户不在这台电脑前，装完就不再看电脑了 —— 必须自动送新版，
+ * 否则新特性永远到不了他手上。关掉的方式是 config.json 的 update.autoApply=false。
+ */
+let updateService=null;
+/** 上一轮的请求计数与最后一次"有业务"的时间，用来判断现在能不能重启。 */
+let lastRequests=-1;
+let lastRequestsAt=Date.now();
+/**
+ * 现在够不够"闲"。
+ *
+ * 替换文件本身不打断已建立的连接，**重启会**（隧道重连 + App 短线几秒）。
+ * 所以在没有活跃请求、且已静默 45 秒时才重启 —— 用户最不可能正在操作手机。
+ */
+function idleForUpdate(){
+  const stats=gatewayRef?gatewayRef.snapshot():{};
+  const requests=Number(stats.requests??0);
+  if(requests!==lastRequests){lastRequests=requests;lastRequestsAt=Date.now();}
+  return Number(stats.active??0)===0&&Date.now()-lastRequestsAt>45000;
+}
+/**
+ * 用独立重启器完成"替换后重启"。
+ *
+ * 不能在本进程里重启自己：新进程会撞上仍被占用的 18772（EADDRINUSE），而
+ * watchdog 每 5 分钟才来一次。update-relaunch.mjs 会等本 PID 消失、确认端口
+ * 空出来，再用零窗口的 .vbs 拉起 —— 用户手机上就是几秒钟的重连。
+ */
+function restartSelf(){
+  try{
+    const script=path.join(TOOL_ROOT,'update-relaunch.mjs');
+    spawn(process.execPath,[script,String(process.pid),String(config.gatewayPort)],{
+      detached:true,stdio:'ignore',windowsHide:true,
+    }).unref();
+    console.log('update: 已交给重启器，本进程即将退出');
+  }catch(error){
+    console.log(`update: 重启器未启动（${String(error?.message??error).slice(0,120)}），等待 watchdog 拉起`);
+  }
+  setTimeout(()=>{void stop().finally(()=>process.exit(0));},600);
+}
+/**
+ * 控制面合并视图：gateway.mjs 只接受**一个** getControlService，
+ * 而 /pal-control 下现在有两组端点（重启、更新）。这里按前缀分派，
+ * 并把两者的状态合并进 /api/pair/status —— App 打开就能看到"能不能更新"。
+ */
+const controlHub={
+  claims:pathname=>Boolean(restartService?.claims?.(pathname))||Boolean(updateService?.claims?.(pathname)),
+  handle:(req,res,pathname)=>{
+    const service=[restartService,updateService].find(entry=>entry?.claims?.(pathname));
+    return service?service.handle(req,res,pathname):undefined;
+  },
+  snapshot:()=>({...(restartService?.snapshot?.()??{}),update:updateService?.snapshot?.()??null}),
+};
 const published=publishedOrigin(config);
 const gateway=createGateway({publicOrigin:published,getTargetPort:()=>targetPort,
   getDirectEntries:()=>(gatewayRef?gatewayRef.liveDirectEntries():[]).filter(entry=>entry.listening),
@@ -74,9 +169,10 @@ const gateway=createGateway({publicOrigin:published,getTargetPort:()=>targetPort
   // 若在这里直接取值，createGateway 求值时 localPanel 还是 null，入口会永久失效。
   // 这与上面 getDirectEntries 用闭包延迟读 gatewayRef 是同一个坑，别踩第二次。
   getLocalPanel:()=>localPanel,
-  // 远程重启控制面（/pal-control/*）。只在网关进程内活着，因此 DSH 重启期间
-  // 手机的进度流不会断；鉴权与限流在 restart-service.mjs 里。
-  getControlService:()=>restartService,
+  // 远程重启 + 自更新控制面（/pal-control/*）。只在网关进程内活着，因此
+  // DSH 重启期间手机的进度流不会断；鉴权与限流在 restart-service.mjs 里，
+  // 更新端点复用同一份配对鉴权（见 controlHub）。
+  getControlService:()=>controlHub,
   // 把隧道客户端的真实状态交给网关，用于 /api/pair/status 的诊断注入。
   // 用户在 App 里就能看到「隧道被拒绝 + 原因」，不必再靠命令行排查。
   getTunnelState:()=>({clientState,clientReason,provider:config.provider,
@@ -94,6 +190,24 @@ restartService=createRestartService({
 });
 await gateway.listen(config.gatewayPort);
 console.log('Loopback gateway started; this does not establish business readiness.');
+/**
+ * 装配自更新。**必须在 listen 之后**：重启器要连的端口、要报告的地址都是这时才确定；
+ * 也更不该在端口还没绑上时就去替换文件（那等于一边起一边改自己）。
+ */
+updateService=createUpdateService({
+  directory,
+  codeDir:TOOL_ROOT,
+  // 环境变量是给"临时想跳过"用的；长期开关走 config.json 的 update 段。
+  autoApply:config.update?.autoApply!==false&&process.env.PAL_UPDATE_AUTO!=='0',
+  checkIntervalMs:config.update?.checkIntervalMinutes===0
+    ?0
+    :(config.update?.checkIntervalMinutes??30)*60*1000,
+  isIdle:idleForUpdate,
+  restarter:restartSelf,
+  authorize:cookie=>restartService.authorize(cookie),
+  log:message=>console.log(message),
+});
+updateService.start();
 /**
  * 装配节点面板。
  *
@@ -318,9 +432,29 @@ async function update(){
     lastStateWriteWarning=Date.now();
     console.warn(`Gateway status write failed (${saved.code}); the tunnel remains active and the next update will retry.`);
   }
+  /**
+   * 自更新的每轮钩子。tick 内部自己判断"有没有新版、够不够闲、是不是正在忙"，
+   * 这里只负责给它机会 —— 不用 await，更新慢不该拖住隧道与 DSH 发现的刷新。
+   */
+  void updateService?.tick?.();
+  /**
+   * 第一轮跑完 = 新版本真的起来了（端口在听、DSH 发现跑过、状态写成功）。
+   * 到这时才：
+   *   1. 摘掉启动期异常接管（恢复 Node 默认行为，别把运行期 bug 吞成静默失效）；
+   *   2. 删掉 update-pending.json —— 新版本从此"确认可用"，下次不会误回滚。
+   */
+  if(booting){
+    booting=false;
+    releaseStartupHandlers();
+    void updateService?.noteStartup?.();
+  }
 }
 async function stop(){
-  if(stopping)return;stopping=true;if(child)child.kill();await gateway.close();
+  if(stopping)return;stopping=true;
+  // 先停定时器：更新检查在退出过程中发请求没有意义，还可能把退出拖慢。
+  try{updateService?.stop?.();}catch{}
+  if(child)child.kill();
+  await gateway.close();
 }
 process.on('SIGINT',()=>{stop().finally(()=>process.exit(0));});
 process.on('SIGTERM',()=>{stop().finally(()=>process.exit(0));});

@@ -846,5 +846,7 @@ export function createRestartService({directory,getTargetPort,findDshPort,log=()
     return {available:true,phase:run?.phase??'idle',runId:run?.id??null,dryRun,mode:effectiveMode};
   }
 
-  return {claims,handle,snapshot,progressFile};
+  // authorize 单独导出：自更新控制面要用**同一套**配对凭据校验。
+  // 复制一份校验逻辑会变成两处准入标准，一处改了另一处忘改 = 一半端点可被未配对设备访问。
+  return {claims,handle,snapshot,progressFile,authorize:authenticated};
 }
