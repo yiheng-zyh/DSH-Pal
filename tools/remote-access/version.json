@@ -1,8 +1,8 @@
 {
   "tool": "dsh-pal-remote-access",
   "version": "0.1.0",
-  "commit": "8b23443",
-  "builtAt": "2026-12-08T15:09:02.900Z",
+  "commit": "d3fabb1",
+  "builtAt": "2026-12-08T15:21:09.703Z",
   "files": {
     "channel-plan.mjs": "4ce47aefed1c6bb772d064f9a56389828f89e2ce07257362424075c2fd7f92e8",
     "channel-switch.mjs": "839c6d1296ced5a85d30f4532cea5b9d1c82f6c594e0c84d820ae338cf8f14a4",
@@ -57,7 +57,7 @@
     "update-cli.mjs": "6b385c0de787530497707f7bbc101d9982b1ee11bfef9b3fdef16612e595cb5d",
     "update-gateway.cmd": "b453e943efd44293b1e85d0bd71cb0c584d94140d53f9e14430effdfd59b8ca5",
     "update-relaunch.mjs": "78a9a9fb29e08f9695f32b1c52aa192fd3952ef4d41971120db2f871afab59e8",
-    "update-service.mjs": "c4c3f9399be4c0126366ba92fff9395db99367696295b79732f6e10c11ab8712",
+    "update-service.mjs": "370f36042e836ec55e1696bdafa5b8e3e5e9ab47598d43a1501a20f171bd9858",
     "watchdog-hidden.vbs": "5858fba0aa3c2c2a13a6343b209114d875bd2a5b72ef90a3aa50f2eca15280e2",
     "windows.mjs": "24a59ac97b3db2e4265f8861926d6886e8f4e2bc2f5d77713af3413b4d7469a8"
   }

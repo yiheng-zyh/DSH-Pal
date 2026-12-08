@@ -57,7 +57,12 @@ async function fixture() {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'pal-data-'));
   await fs.writeFile(path.join(codeDir, 'package.json'), JSON.stringify({ name: 'dsh-pal-remote-access', version: '0.1.0' }));
   await fs.writeFile(path.join(codeDir, 'version.json'), JSON.stringify({
-    tool: TOOL_ID, version: '0.1.0', commit: 'oldcommit', files: {},
+    tool: TOOL_ID,
+    version: '0.1.0',
+    commit: 'oldcommit',
+    // files 不能为空：空清单会被 parseManifest 整份判为非法（防"半截清单"覆盖用户文件），
+    // 那样 localCommit 就读不到，测试也就测不到真实路径。
+    files: { 'gateway.mjs': sha('old gateway') },
   }));
   await fs.writeFile(path.join(codeDir, 'gateway.mjs'), 'export const version = "1";\n');
   await fs.writeFile(path.join(codeDir, 'run.mjs'), 'console.log("run v1");\n');
@@ -176,4 +181,16 @@ test('tick 只在有新版且空闲时动手', async () => {
   service.state.checkedAt = new Date(Date.now() - 120_000).toISOString();
   await service.tick();
   assert.equal(service.state.phase, 'restarting');
+});
+
+test('prime 不联网就填好本地版本（避免刚重启的网关被误报过低）', async () => {
+  const { codeDir, directory } = await fixture();
+  const service = createUpdateService({ directory, codeDir, checkIntervalMs: 0, allowGitRepo: true });
+  // 未联网、未检查
+  assert.equal(service.state.local, null);
+  await service.prime();
+  assert.equal(service.state.local, '0.1.0');
+  assert.equal(service.state.localCommit, 'oldcommit');
+  // 关键：known 由网关侧派生，local 有值就不会被判"版本未知 = 过低"
+  assert.equal(service.snapshot().local, '0.1.0');
 });

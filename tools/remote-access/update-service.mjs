@@ -23,6 +23,7 @@ import {
   TOOL_ROOT,
   MANIFEST_FILE,
   checkForUpdate,
+  localVersion,
   readLocalManifest,
 } from './update-check.mjs';
 import {
@@ -138,6 +139,27 @@ export function createUpdateService({
     if (busy) return Promise.resolve({ ok: false, error: 'busy' });
     busy = (async () => task())().finally(() => { busy = null; });
     return busy;
+  }
+
+  /**
+   * 把本地版本先填进状态，**不联网**。
+   *
+   * 为什么必须有：`state.local` 原来只在 `checkNow` 里赋值，而首查在启动 90 秒后。
+   * 那 90 秒里 App 读 `/api/pair/status` 拿到 `local=null`，会按"版本未知 = 过低"
+   * 提示用户升级 —— 明明刚重启过的新网关也被催，属于假报警。
+   * 本地版本读磁盘就有，没有任何理由等网络。
+   */
+  async function prime() {
+    try {
+      state.local = await localVersion(codeDir);
+      const manifest = await readLocalManifest(codeDir);
+      state.localCommit = manifest?.commit ?? null;
+      await persist();
+    } catch (error) {
+      // 读不到就保持 null（后面 checkNow 会再试），但要留一行日志 ——
+      // 静默吞掉会让「版本一直是未知」变成没有线索的怪现象。
+      log(`update: 本地版本读取失败 ${String(error?.message ?? error).slice(0, 120)}`);
+    }
   }
 
   /** 检查一次（不下载）。force=true 时忽略"刚查过"的节流。 */
@@ -365,6 +387,8 @@ export function createUpdateService({
   }
 
   function start() {
+    // 先把本地版本填进状态（同步语义上的"立即可用"），再排检查定时器。
+    void prime();
     if (checkIntervalMs <= 0) return;
     initialTimer = setTimeout(() => { void checkNow({ force: true }); }, initialDelayMs);
     initialTimer.unref?.();
@@ -441,6 +465,7 @@ export function createUpdateService({
     start,
     stop,
     tick,
+    prime,
     checkNow,
     applyNow,
     noteStartup,
