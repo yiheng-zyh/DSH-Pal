@@ -63,6 +63,24 @@ fun UpdatesScreen(onBack:()->Unit){
                         state.downloading->{
                             val total=release?.apkSize?:0L
                             val percent=if(total>0)(state.downloaded*100/total).coerceIn(0,100)else 0
+                            // 进度条与文字并存：只有文字时看不出"还在动还是卡住了"，
+                            // 而下载中途最需要的正是这个判断。总大小未知（=0）时不画条，
+                            // 免得永远停在 0% 反而像卡死。
+                            if(total>0){
+                                Box(
+                                    Modifier.fillMaxWidth().height(6.dp).background(
+                                        MiuixTheme.colorScheme.secondaryVariant,
+                                        androidx.compose.foundation.shape.RoundedCornerShape(3.dp),
+                                    ),
+                                ){
+                                    Box(
+                                        Modifier.fillMaxWidth(percent/100f).height(6.dp).background(
+                                            MiuixTheme.colorScheme.primary,
+                                            androidx.compose.foundation.shape.RoundedCornerShape(3.dp),
+                                        ),
+                                    )
+                                }
+                            }
                             Text("下载 $percent% · ${ResourceLoad.size(state.downloaded)} / ${ResourceLoad.size(total)}",fontSize=13.sp)
                             Button(onClick={updates.cancelDownload()}){Text("取消下载")}
                         }
