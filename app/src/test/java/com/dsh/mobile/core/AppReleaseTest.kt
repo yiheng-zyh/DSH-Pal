@@ -66,16 +66,25 @@ class AppReleaseTest {
     }
     @Test fun downloadJsonProvidesLanzouMirrorOnlyWhenNewerAndValid(){
         val sha="d".repeat(64)
-        val json=JSONObject().put("version","0.2.0").put("versionCode",11).put("sizeMb",80.8)
-            .put("sha256",sha.uppercase()).put("apkName","DSH-Pal-0.2.0.apk")
+        // 精确字节（新格式，蓝奏云 latest.json 与 download.json 都带）→ 启用蓝奏云入口。
+        val exact=JSONObject().put("version","0.2.0").put("versionCode",11).put("sizeBytes",84857907)
+            .put("sizeMb",80.9).put("sha256",sha.uppercase()).put("apkName","DSH-Pal-0.2.0.apk")
             .put("lanzou",JSONObject().put("url","https://wwbvv.lanzoul.com/b01i5zkceh").put("password","i1x2"))
-        val r=AppRelease.fromDownloadJson(json.toString(),"0.1.1")
+        val r=AppRelease.fromDownloadJson(exact.toString(),"0.1.1")
         assertNotNull(r);assertEquals("0.2.0",r!!.version);assertTrue(r.hasLanzou);assertFalse(r.downloadable)
         assertEquals(sha,r.sha256);assertEquals("DSH-Pal-0.2.0.apk",r.apkName)
-        assertEquals((80.8*1024*1024).toLong(),r.apkSize)
+        // 必须是精确字节，不能是 (80.9*1MB) 这类近似值：差 28KB 就会在校验时必然失败。
+        assertEquals(84857907L,r.apkSize)
         // 不高于当前版本 → 不提供
-        assertNull(AppRelease.fromDownloadJson(json.toString(),"0.2.0"))
-        assertNull(AppRelease.fromDownloadJson(json.toString(),"0.3.0"))
+        assertNull(AppRelease.fromDownloadJson(exact.toString(),"0.2.0"))
+        assertNull(AppRelease.fromDownloadJson(exact.toString(),"0.3.0"))
+        // 只有 sizeMb（旧格式）：版本照报，但**不给蓝奏云入口** —— 近似大小下载必然在校验处失败，
+        // 与其让用户白下 80MB，不如只提示版本、走 GitHub。
+        val approx=JSONObject().put("version","0.2.0").put("sizeMb",80.8).put("sha256",sha)
+            .put("lanzou",JSONObject().put("url","https://wwbvv.lanzoul.com/b01i5zkceh"))
+        val legacy=AppRelease.fromDownloadJson(approx.toString(),"0.1.1")
+        assertNotNull(legacy);assertFalse(legacy!!.hasLanzou)
+        assertEquals((80.8*1024*1024).toLong(),legacy.apkSize)
         // 缺校验值 / 缺大小 / 坏 JSON → 不提供
         assertNull(AppRelease.fromDownloadJson(JSONObject().put("version","0.2.0").put("sizeMb",80.8).toString(),"0.1.1"))
         assertNull(AppRelease.fromDownloadJson(JSONObject().put("version","0.2.0").put("sha256",sha).toString(),"0.1.1"))

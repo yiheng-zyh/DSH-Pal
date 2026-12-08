@@ -15,9 +15,15 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import okhttp3.*
 
+/**
+ * 下载阶段。独立于"有没有在下载"的布尔值：用户要看的不只是"在动"，
+ * 而是"现在卡在解析地址、还是已经在传字节、还是在校验"。取消与失败也归到阶段里说清楚。
+ */
+enum class DownloadStage { Idle, Resolving, Downloading, Verifying, Ready, Failed }
+
 data class UpdateState(val checking:Boolean=false,val checkedAt:Long=0,val message:String="尚未检查更新",val release:AppRelease?=null,
                        val announcements:List<AppAnnouncement> = emptyList(),val announcementMessage:String="",val downloading:Boolean=false,
-                       val downloaded:Long=0,val readyFile:File?=null,val downloadMessage:String="",val automatic:Boolean=true,val previews:Boolean=true,val popups:Boolean=true,val readRevision:Int=0,
+                       val downloaded:Long=0,val stage:DownloadStage=DownloadStage.Idle,val readyFile:File?=null,val downloadMessage:String="",val automatic:Boolean=true,val previews:Boolean=true,val popups:Boolean=true,val readRevision:Int=0,
                        /** 远程更新说明；null 表示未配置或拉取失败，调用方回退到 APK 内置文本。 */
                        val releaseNotes:String?=null)
 
@@ -56,8 +62,18 @@ class AppUpdates private constructor(context:Context) {
         scope.launch{
             try{
                 var release=state.value.release;var releaseMessage=""
-                var mirror:AppRelease?=null
-                try{ mirror=runCatching{AppRelease.fromDownloadJson(text(AppLinks.DOWNLOAD_JSON,256*1024),BuildConfig.VERSION_NAME)}.getOrNull() }catch(_:Exception){}
+                /**
+                 * 元数据源顺序（2026-12-08 调整）：
+                 *   ① 蓝奏云 latest.json —— 国内实测可达，且与包体同一个地方（自举）
+                 *   ② GitHub Releases API —— 判断"有没有新版"最权威，但国内时通时不通
+                 *   ③ github.io download.json —— 兜底（电脑侧实测该域名会超时，所以排最后）
+                 *
+                 * 顺序换过的原因很具体：原来 ① 其实是 github.io，② 才是 API ——
+                 * 两条都在 GitHub 系，蓝奏云里那 80 MB 的包就永远没人点得到。
+                 */
+                var mirror:AppRelease?=runCatching{
+                    LanzouMeta.fetch(app)?.let{AppRelease.fromDownloadJson(it,BuildConfig.VERSION_NAME)}
+                }.getOrNull()
                 try{
                     val body=text(AppLinks.RELEASE_API,1024*1024)
                     release=AppRelease.latest(body,BuildConfig.VERSION_NAME,state.value.previews)
@@ -70,12 +86,19 @@ class AppUpdates private constructor(context:Context) {
                 }catch(e:Exception){
                     releaseMessage=if(e is RateLimited)"检查过于频繁，请稍后重试或打开发布页"else "暂时无法检查更新，请检查网络后重试"
                 }
-                // 国内下载页（蓝奏云）与 GitHub 任一可用即提示新版本；同版本时把蓝奏云信息并入，供优先下载。
+                if(mirror==null){
+                    mirror=runCatching{AppRelease.fromDownloadJson(text(AppLinks.DOWNLOAD_JSON,256*1024),BuildConfig.VERSION_NAME)}.getOrNull()
+                }
+                // 国内源（蓝奏云/下载页）与 GitHub 任一可用即提示新版本；同版本时把蓝奏云入口并入，
+                // 让用户不必先翻到 GitHub 才知道包在哪。**同版本不算"发现新版本"**——否则每次检查
+                // 都会在"已是最新"时误报一条更新。
                 val gh=release
+                val installed=ReleaseVersion.parse(BuildConfig.VERSION_NAME)
+                val mirrorNewer=mirror?.let{m->runCatching{installed!=null&&ReleaseVersion.parse(m.version)!!>installed}.getOrDefault(false)}?:false
                 release=when{
                     gh!=null&&mirror!=null&&mirror.version==gh.version->gh.copy(lanzouUrl=mirror.lanzouUrl,lanzouPassword=mirror.lanzouPassword,apkName=mirror.apkName)
                     gh!=null->gh
-                    mirror!=null->{releaseMessage="发现新版本 ${mirror.version}（国内下载）";mirror}
+                    mirrorNewer->{releaseMessage="发现新版本 ${mirror.version}（国内下载）";mirror}
                     else->null
                 }
                 var news:List<AppAnnouncement>?=null;var newsMessage="";var remoteNotes:String?=null
@@ -133,7 +156,7 @@ class AppUpdates private constructor(context:Context) {
         if(channel==Channel.Lanzou&&!release.hasLanzou){mutable.update{it.copy(downloadMessage="本版本未提供蓝奏云下载")};return}
         if(channel==Channel.Github&&!release.downloadable){mutable.update{it.copy(downloadMessage="本版本未提供 GitHub 下载")};return}
         cancelled.set(false)
-        mutable.update{it.copy(downloading=true,downloaded=0,readyFile=null,downloadMessage="正在下载，离开页面仍可继续；结束 App 会中断")}
+        mutable.update{it.copy(downloading=true,downloaded=0,stage=DownloadStage.Resolving,readyFile=null,downloadMessage="正在准备下载…")}
         downloading=scope.launch{
             try{
                 val directory=File(app.cacheDir,"app-updates")
@@ -151,7 +174,7 @@ class AppUpdates private constructor(context:Context) {
                                     val body=response.body?:throw IOException("下载内容为空")
                                     var last=0L
                                     body.byteStream().use{input->UpdateDownload.receive(input,directory,release.apkSize,release.sha256,{cancelled.get()||!isActive}){bytes->
-                                        val now=System.currentTimeMillis();if(now-last>=250||bytes==release.apkSize){last=now;mutable.update{it.copy(downloaded=bytes)}}
+                                        val now=System.currentTimeMillis();if(now-last>=250||bytes==release.apkSize){last=now;mutable.update{it.copy(downloaded=bytes,stage=DownloadStage.Downloading)}}
                                     }}
                                 }
                                 received=true
@@ -163,27 +186,29 @@ class AppUpdates private constructor(context:Context) {
                     }
                     if(!received){
                         kotlin.check(release.apkUrl!=null){"暂无可用下载源，请稍后重试或从发布页下载"}
-                        open(release.apkUrl!!,true).use{response->
+                        open(release.apkUrl,true).use{response->
                             kotlin.check(response.code==200){"下载暂不可用，请稍后重试"}
                             val body=response.body?:throw IOException("下载内容为空")
                             kotlin.check(body.contentLength()==-1L||body.contentLength()==release.apkSize){"安装包大小与发布记录不一致"}
                             var last=0L
                             body.byteStream().use{input->UpdateDownload.receive(input,directory,release.apkSize,release.sha256,{cancelled.get()||!isActive}){bytes->
-                                val now=System.currentTimeMillis();if(now-last>=250||bytes==release.apkSize){last=now;mutable.update{it.copy(downloaded=bytes)}}
+                                val now=System.currentTimeMillis();if(now-last>=250||bytes==release.apkSize){last=now;mutable.update{it.copy(downloaded=bytes,stage=DownloadStage.Downloading)}}
                             }}
                         }
                     }
                     saved
                 }
                 if(cancelled.get()||!isActive)throw CancellationException()
+                mutable.update{it.copy(stage=DownloadStage.Verifying,downloadMessage="正在校验安装包…")}
                 UpdateInstaller.verify(app,file,release)
-                mutable.update{it.copy(downloading=false,downloaded=release.apkSize,readyFile=file,downloadMessage="下载完成，校验通过，点击安装更新")}
+                mutable.update{it.copy(downloading=false,downloaded=release.apkSize,stage=DownloadStage.Ready,readyFile=file,downloadMessage="下载完成，校验通过，可以安装")}
             }catch(e:Exception){
-                val message=if(cancelled.get()||e is CancellationException||e is java.util.concurrent.CancellationException)"下载已取消，可重新下载"else when(e){
+                val cancelledNow=cancelled.get()||e is CancellationException||e is java.util.concurrent.CancellationException
+                val message=if(cancelledNow)"下载已取消，可重新下载"else when(e){
                     is IllegalStateException,is IllegalArgumentException->e.message?.take(160)?:"安装包校验失败"
                     else->"下载中断，请检查网络后重试"
                 }
-                mutable.update{it.copy(downloading=false,readyFile=null,downloadMessage=message)}
+                mutable.update{it.copy(downloading=false,stage=if(cancelledNow)DownloadStage.Idle else DownloadStage.Failed,readyFile=null,downloadMessage=message)}
             }finally{downloadCall=null}
         }
     }

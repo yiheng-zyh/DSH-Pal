@@ -11,6 +11,20 @@ object AppLinks {
     const val ANNOUNCEMENTS="https://raw.githubusercontent.com/yiheng-zyh/DSH-Pal/main/updates/announcements.json"
     const val DOWNLOAD_JSON="https://yiheng-zyh.github.io/DSH-Pal/download/download.json"
     const val BILIBILI="https://space.bilibili.com/1834666481"
+
+/**
+ * 蓝奏云**固定文件夹**与其中的元数据文件名。
+ *
+ * 为什么把元数据也放蓝奏云：GitHub API / github.io 在国内并不可靠（实测有网络把
+ * api.github.com 解析到 127.0.0.1、github.io 直连超时），而"判断有没有新版"必须先拿到
+ * 版本号、包名、精确字节数与 sha256。若元数据只放 GitHub，蓝奏云里那个 APK 就永远点不到。
+ *
+ * 为什么地址写死在 App 里：这是**自举**问题 —— "要先拿到元数据才知道元数据在哪"。
+ * 所以文件夹位置必须是内置常量。这两个值不是凭据，是公开分享链接（任何人都能打开）。
+ */
+const val LANZOU_FOLDER="https://wwbvv.lanzoul.com/b01i5zkceh"
+const val LANZOU_PASSWORD="i1x2"
+const val LANZOU_META="latest.json"
     fun releaseUrl(raw:String):Boolean=runCatching {
         val u=URI(raw)
         u.scheme=="https"&&u.host=="github.com"&&u.userInfo==null&&u.port==-1&&u.rawQuery==null&&u.rawFragment==null&&
@@ -58,18 +72,28 @@ data class AppRelease(val id:String,val version:String,val title:String,val note
     val downloadable get()=apkUrl!=null&&sha256!=null
     val hasLanzou get()=!lanzouUrl.isNullOrBlank()&&sha256!=null
     companion object {
-        /** 国内下载页数据（GitHub Pages 托管的 download.json），含蓝奏云文件夹与校验值。 */
+        /** 国内下载页数据（GitHub Pages 的 download.json，或蓝奏云里的 latest.json），含蓝奏云文件夹与校验值。 */
         fun fromDownloadJson(json:String,current:String):AppRelease? {
             val installed=ReleaseVersion.parse(current)?:return null
             val root=runCatching{JSONObject(json)}.getOrNull()?:return null
             val tag=root.optString("version");val v=ReleaseVersion.parse(tag)?:return null
+            // 不高于当前版本 → 不提供（同版本不构成"有新版"；否则每次检查都会在"已是最新"时误报）。
             if(v<=installed)return null
-            val sizeMb=root.optDouble("sizeMb",0.0);if(sizeMb<=0)return null
+            // 大小必须**精确**：下载器流式写到 size 就校验 count==size，安装前 UpdateInstaller.verify
+            // 还会用同一个 size 再核一次。早先只存 sizeMb（1 位小数，80.9 → 84,829,798 字节），
+            // 而真实包是 84,857,907 —— 差 28 KB，必然在最后一步报「大小与发布记录不一致」，
+            // 看着像网络问题，实际永远是失败。所以只有**给了 sizeBytes** 才启用蓝奏云下载入口；
+            // 仅 sizeMb 时降级为"只能看版本、走 GitHub"，不给一个注定失败的按钮。
+            val sizeBytes=root.optLong("sizeBytes",0L).takeIf{it in 1..262144000L}
+            val sizeMb=root.optDouble("sizeMb",0.0)
+            val approximate=if(sizeBytes==null&&sizeMb>0)(sizeMb*1024*1024).toLong()else 0L
+            val size=sizeBytes?:approximate
+            if(size<=0)return null
             val sha=root.optString("sha256").lowercase();if(!sha.matches(Regex("[a-f0-9]{64}")))return null
-            val lanzou=root.optJSONObject("lanzou")
+            val lanzou=if(sizeBytes!=null)root.optJSONObject("lanzou")else null
             val name=root.optString("apkName").ifBlank{"DSH-Pal-$tag.apk"}
             return AppRelease("mirror-$tag",tag,"DSH Pal $tag","",root.optString("github").ifBlank{AppLinks.RELEASES},
-                null,(sizeMb*1024*1024).toLong(),sha,null,root.optString("updated").take(40),
+                null,size,sha,null,root.optString("updated").take(40),
                 lanzou?.optString("url")?.takeIf{it.isNotBlank()},lanzou?.optString("password")?.takeIf{it.isNotBlank()},name)
         }
         fun latest(json:String,current:String,includePreview:Boolean):AppRelease? {
