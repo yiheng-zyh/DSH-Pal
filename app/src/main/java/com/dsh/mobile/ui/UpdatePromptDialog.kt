@@ -92,10 +92,12 @@ fun UpdatePromptDialog(
                         .verticalScroll(rememberScrollState())
                 ) {
                     Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                        val gatewaySnapshot = gateway
-                        if (showGateway && gatewaySnapshot != null) {
+                        val snapshot = gateway
+                        // 判空就地做：`showGateway` 这种派生变量会让编译器把非空性
+                        // 和条件绑在一起，反而多出一条"条件恒真"的警告。
+                        if (snapshot != null && (snapshot.belowMinimum || snapshot.newerExists)) {
                             GatewaySection(
-                                gateway = gatewaySnapshot,
+                                gateway = snapshot,
                                 busy = gatewayBusy,
                                 message = gatewayMessage,
                                 onUpgrade = onGatewayUpgrade,
@@ -123,11 +125,13 @@ fun UpdatePromptDialog(
                 Spacer(Modifier.height(18.dp))
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     Button(onClick = onIssue, modifier = Modifier.weight(1f)) { Text("提 Issue", fontSize = 14.sp) }
-                    // 软强制：只关本次，不写「已看过」，下次启动还会提示。
+                    // 出口按钮按界面文案规范统一为「取消」/「知道了」：
+                    // 「稍后」这类临时性说法既口语、又让用户以为系统会替他一直记着。
+                    // 语义仍是软强制：只关本次，不写「已看过」，下次启动还会提示。
                     // 不阻断进入工作台 —— 升级动作在电脑上，那台电脑此刻可能不在手边；
                     // 把 App 锁死只会让用户连「远程重启电脑」这个自救入口都用不了。
                     Button(onClick = onDismiss, modifier = Modifier.weight(1f)) {
-                        Text(if (gatewayRequired) "稍后" else if (hasUpdate) "取消" else "知道了", fontSize = 14.sp)
+                        Text(if (hasUpdate || gatewayRequired) "取消" else "知道了", fontSize = 14.sp)
                     }
                 }
             }

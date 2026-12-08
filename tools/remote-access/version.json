@@ -1,8 +1,8 @@
 {
   "tool": "dsh-pal-remote-access",
   "version": "0.1.0",
-  "commit": "c07bde3",
-  "builtAt": "2026-12-08T14:49:05.741Z",
+  "commit": "8b23443",
+  "builtAt": "2026-12-08T15:09:02.900Z",
   "files": {
     "channel-plan.mjs": "4ce47aefed1c6bb772d064f9a56389828f89e2ce07257362424075c2fd7f92e8",
     "channel-switch.mjs": "839c6d1296ced5a85d30f4532cea5b9d1c82f6c594e0c84d820ae338cf8f14a4",
@@ -52,7 +52,7 @@
     "state.mjs": "28c6f54d2e900a36eefde776d474f48c7e0468e9243a36558325c0229dc87e57",
     "trust.mjs": "4302c93bd9c6683876bcdae72575e5779074220e1bec186672c171fecf7deb27",
     "unavailable.mjs": "a6289ad32ac02ac043084eb7662ae81016b3185747c5fe6ee88eb2a86c007731",
-    "update-apply.mjs": "7637766f46e8a0bf0eb046ec3c396279859f95e492814c23faf2bf638b575118",
+    "update-apply.mjs": "67294eba0f82c0e41217b91396e636eaba12f23685dc42362d5eb44d87f61bcb",
     "update-check.mjs": "8c76a222547e300ae13638572b9911ce8f352742ca7931aec7aa1fd5db14f5d0",
     "update-cli.mjs": "6b385c0de787530497707f7bbc101d9982b1ee11bfef9b3fdef16612e595cb5d",
     "update-gateway.cmd": "b453e943efd44293b1e85d0bd71cb0c584d94140d53f9e14430effdfd59b8ca5",

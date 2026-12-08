@@ -289,11 +289,11 @@ node update-cli.mjs rollback   # 新版起不来时退回上一个版本
 | 新版起不来 | 被 `update-pending.json` 捕获 | 自动回滚，日志在 `gateway-autostart.log`；也可 `node update-cli.mjs rollback` |
 | 更新成功但功能没变 | 只在电脑端重启后才生效 | `update-relaunch.mjs` 会自动做；手动跑的话退出再启动一次网关 |
 
-### 发布者（自己）要注意
+### 修改本目录代码后的必要步骤
 
-发版前在工具目录执行 **`node make-version.mjs`**（或 `--bump` 自动 patch+1），把 `version.json` 一起提交。忘了跑**不会弄坏用户**（清单旧 = 不更新），但这次发布就送不出去。
+改完代码需在工具目录执行 **`node make-version.mjs`**（或 `--bump` 自动 patch+1），把生成的 `version.json` 一并提交。未执行时不会影响已安装用户（清单未变即不下发），但本次改动不会被分发。
 
 - `version.json` 只收录运行需要的文件（`*.mjs` 除测试/校验脚本、`*.ps1`、`*.vbs`、`*.cs`、`*.cmd`、`package.json`），文档与测试不进包。
 - 清单里的文件名必须是**裸文件名**（带路径分隔符的会被整份清单判为非法），这是防路径穿越的硬约束。
-- 改了 `package.json` 的依赖时，更新会标记 `depsChanged`，但**不会**自动 `npm install` —— 依赖由人决定。
+- 依赖声明变化时，更新会标记 `depsChanged`，但**不会**自动 `npm install`。
 

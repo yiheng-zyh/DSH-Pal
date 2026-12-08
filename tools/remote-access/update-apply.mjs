@@ -225,9 +225,8 @@ export async function rollbackFromDirectory({ backupDir, targetDir }) {
 /**
  * 开发机保护：本工具目录在 git 工作区里时，默认**不做**自动替换。
  *
- * 作者本机就是 `D:\dsh-mobile`（私有源）和公开仓源码目录 —— 自动替换会弄脏
- * 工作区、让「未推送改动」清单失真，最坏还会把未提交的代码覆盖掉。
- * 真实用户是从 GitHub 下载 zip 解压的，那里没有 .git，更新照常生效。
+ * 源码装法下，自动替换会覆盖未提交的改动并让本地工作区变脏；从发布包解压安装的
+ * 目录没有 `.git`，更新照常生效。所以这个保护只影响「改代码的人」，不影响用户。
  */
 export async function insideGitWorktree(dir) {
   let current = path.resolve(dir);
