@@ -1,4 +1,4 @@
-﻿package com.dsh.mobile.update
+package com.dsh.mobile.update
 
 import android.content.Context
 import android.webkit.CookieManager
@@ -200,16 +200,33 @@ class AppUpdates private constructor(context:Context) {
                     }
                     if(!received){
                         kotlin.check(release.apkUrl!=null){"暂无可用下载源，请稍后重试或从发布页下载"}
-                        mutable.update{it.copy(stage=DownloadStage.Connecting,downloadMessage="正在连接服务器…")}
-                        open(release.apkUrl,true).use{response->
-                            kotlin.check(response.code==200){"下载暂不可用，请稍后重试"}
-                            val body=response.body?:throw IOException("下载内容为空")
-                            kotlin.check(body.contentLength()==-1L||body.contentLength()==release.apkSize){"安装包大小与发布记录不一致"}
-                            var last=0L
-                            body.byteStream().use{input->UpdateDownload.receive(input,directory,release.apkSize,release.sha256,{cancelled.get()||!isActive}){bytes->
-                                val now=System.currentTimeMillis();if(now-last>=250||bytes==release.apkSize){last=now;mutable.update{it.copy(downloaded=bytes,stage=DownloadStage.Downloading)}}
-                            }}
+                        var lastFailure=""
+                        /**
+                         * 逐个候选试：`gh-proxy` → `ghproxy.net` → GitHub 原始地址。
+                         * 2026-12-09 实测同一资产：gh-proxy 1.16 MB/s（CF 已缓存），
+                         * ghproxy.net 12 KB/s（基本不可用），直连多数网络不通。
+                         * 每个候选都要么完整下完并通过 sha256，要么整条丢弃 —— 不留半成品。
+                         */
+                        for(candidate in AppLinks.apkCandidates(release.apkUrl)){
+                            if(cancelled.get()||!isActive)throw CancellationException()
+                            mutable.update{it.copy(stage=DownloadStage.Connecting,downloadMessage="正在连接服务器…")}
+                            val attempt=runCatching{
+                                open(candidate,true).use{response->
+                                    kotlin.check(response.code==200){"HTTP ${response.code}"}
+                                    val body=response.body?:throw IOException("下载内容为空")
+                                    kotlin.check(body.contentLength()==-1L||body.contentLength()==release.apkSize){"安装包大小与发布记录不一致"}
+                                    var last=0L
+                                    body.byteStream().use{input->UpdateDownload.receive(input,directory,release.apkSize,release.sha256,{cancelled.get()||!isActive}){bytes->
+                                        val now=System.currentTimeMillis();if(now-last>=250||bytes==release.apkSize){last=now;mutable.update{it.copy(downloaded=bytes,stage=DownloadStage.Downloading)}}
+                                    }}
+                                }
+                            }
+                            if(attempt.isSuccess){received=true;break}
+                            lastFailure=attempt.exceptionOrNull()?.message?.take(120).orEmpty().ifBlank{"未知错误"}
+                            RunLog.warn("Update","apk source failed: ${candidate.take(70)} -> $lastFailure")
+                            mutable.update{it.copy(downloadMessage="当前通道不可用，换下一个…")}
                         }
+                        if(!received)throw IOException("下载通道都不可用：$lastFailure")
                     }
                     saved
                 }
@@ -259,7 +276,7 @@ class AppUpdates private constructor(context:Context) {
             val u=URI(raw);u.scheme=="https"&&u.userInfo==null&&u.port==-1&&u.rawFragment==null&&(
                 // 元数据镜像按**完整 URL**逐条放行，而不是放行整个域名 —— 这三条是只读资源，
                 // 没必要把 gh-proxy/jsdelivr 的任意路径都开给更新模块。
-                raw in AppLinks.METADATA_MIRRORS||
+                raw in AppLinks.METADATA_MIRRORS||AppLinks.isMirroredAsset(raw)||
                 raw==AppLinks.RELEASE_API||raw==AppLinks.ANNOUNCEMENTS||raw==AppLinks.DOWNLOAD_JSON||AppLinks.releaseUrl(raw)||
                     u.host in setOf("release-assets.githubusercontent.com","objects.githubusercontent.com","github-releases.githubusercontent.com")
             )

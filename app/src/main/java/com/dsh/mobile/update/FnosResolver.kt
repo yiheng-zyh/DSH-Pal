@@ -77,7 +77,7 @@ object FnosResolver {
                         })
                         wv.webViewClient = object : WebViewClient() {
                             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
-                                !isShareHost(request.url.toString())
+                                !isSameShareHost(request.url.toString(), shareUrl)
                             override fun onPageFinished(view: WebView, url: String) {
                                 RunLog.info("Fnos", "page=${url.take(100)}")
                                 drive(view, folderHint, 0) { hit -> if (hit) Unit }
@@ -152,12 +152,18 @@ object FnosResolver {
         wv.layout(0, 0, 1, 1)
     }
 
-    /** 只放行分享站点自身（飞牛的分享页会在同域内跳 :5667）。 */
-    fun isShareHost(url: String): Boolean = runCatching {
+    /**
+     * 只放行分享站点自身（飞牛的分享页会在同域内跳端口）。
+     *
+     * **不要在这里写死具体域名**：那是使用者自己的私有地址，写进源码就等于公开。
+     * 判据改为「与传入的分享链接同域或它的子域」，域名只存在于运行时配置里。
+     */
+    private fun isSameShareHost(url: String, base: String): Boolean = runCatching {
         val u = URI(url)
+        val b = URI(base)
         if (u.scheme != "https") return false
         val host = u.host ?: return false
-        // 目前只服务自建 fnOS；真机上换域名时改这里，别放开整网
-        host.endsWith("zyhzzy.xyz")
+        val root = b.host ?: return false
+        host == root || host.endsWith(".$root")
     }.getOrDefault(false)
 }

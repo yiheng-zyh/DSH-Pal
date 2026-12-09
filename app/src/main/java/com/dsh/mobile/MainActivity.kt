@@ -97,7 +97,12 @@ class MainActivity : ComponentActivity() {
             if (BuildConfig.DEBUG && intent?.getBooleanExtra("debug_download_preview", false) == true) {
                 // 熄屏调试：带 debug_lanzou_autotest 时启动即自动跑一次蓝奏云解析，结果进 logcat。
                 val autoTest = intent?.getBooleanExtra("debug_lanzou_autotest", false) == true
-                com.dsh.mobile.ui.DebugDownloadPreviewScreen(onBack = { finish() }, autoRun = autoTest)
+                val autoMirror = intent?.getBooleanExtra("debug_mirror_autotest", false) == true
+                com.dsh.mobile.ui.DebugDownloadPreviewScreen(
+                    onBack = { finish() },
+                    autoRun = autoTest,
+                    autoMirror = autoMirror,
+                )
                 return@setContent
             }
             DshMobileApp(

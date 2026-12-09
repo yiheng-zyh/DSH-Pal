@@ -37,7 +37,7 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
  * Release 构建里这条路径不可达（MainActivity 用 BuildConfig.DEBUG 拦住）。
  */
 @Composable
-fun DebugDownloadPreviewScreen(onBack: () -> Unit, autoRun: Boolean = false) {
+fun DebugDownloadPreviewScreen(onBack: () -> Unit, autoRun: Boolean = false, autoMirror: Boolean = false) {
     /** 一个可查看的假状态。failedAt 用来演示"只给失败的那一步打叉"。 */
     data class Case(
         val title: String,
@@ -85,6 +85,58 @@ fun DebugDownloadPreviewScreen(onBack: () -> Unit, autoRun: Boolean = false) {
             }
         }.getOrNull()
         text to (System.currentTimeMillis() - started)
+    }
+
+    /** 镜像下载自测：逐个候选试，完整下完并通过 sha256 才算成功。按钮与自动化共用。 */
+    suspend fun runMirrorTest(setText: (String) -> Unit, setDone: (Long) -> Unit): Boolean =
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            val asset = "https://github.com/yiheng-zyh/DSH-Pal/releases/download/v0.1.6/DSH-Pal-0.1.6.apk"
+            val sha = "b7d3b02bb5d103f130a8cf2eb814537c4bd788ee034efe2709bfd79f67b21a81"
+            val size = 84_857_907L
+            val client = OkHttpClient.Builder()
+                .connectTimeout(15, TimeUnit.SECONDS)
+                .readTimeout(60, TimeUnit.SECONDS)
+                .build()
+            var ok = false
+            var lastError = ""
+            for (candidate in AppLinks.apkCandidates(asset)) {
+                setText("尝试 ${candidate.substringBefore("/https")}…")
+                val attempt = runCatching {
+                    val request = Request.Builder().url(candidate)
+                        .header("User-Agent", "DSH-Pal/${com.dsh.mobile.BuildConfig.VERSION_NAME}")
+                        .build()
+                    client.newCall(request).execute().use { response ->
+                        if (response.code != 200) error("HTTP ${response.code}")
+                        val body = response.body ?: error("响应为空")
+                        val dir = File(context.cacheDir, "mirror-test").apply { mkdirs() }
+                        var last = 0L
+                        UpdateDownload.receive(body.byteStream(), dir, size, sha, { false }) { bytes ->
+                            val now = System.currentTimeMillis()
+                            if (now - last >= 400) {
+                                last = now
+                                setDone(bytes)
+                            }
+                        }
+                    }
+                }
+                if (attempt.isSuccess) { ok = true; break }
+                lastError = attempt.exceptionOrNull()?.message?.take(140).orEmpty()
+            }
+            setText(if (ok) "成功：SHA-256 匹配 ✓" else "全部通道失败：$lastError")
+            com.dsh.mobile.core.RunLog.info("MirrorTest", "apk mirror ok=$ok err=$lastError")
+            ok
+        }
+
+    LaunchedEffect(autoMirror) {
+        if (!autoMirror) return@LaunchedEffect
+        busy = true
+        downloaded = 0L
+        val started = System.currentTimeMillis()
+        val ok = runMirrorTest({ downloadText = it }, { downloaded = it })
+        val cost = System.currentTimeMillis() - started
+        com.dsh.mobile.core.RunLog.info("MirrorTest", "auto ok=$ok bytes=$downloaded cost=${cost}ms")
+        downloadText = (if (ok) "自动测试成功：${downloaded / 1024 / 1024} MB，SHA-256 匹配 ✓" else "自动测试失败：$downloadText") + "（${cost}ms）"
+        busy = false
     }
 
     LaunchedEffect(autoRun) {
@@ -135,52 +187,14 @@ fun DebugDownloadPreviewScreen(onBack: () -> Unit, autoRun: Boolean = false) {
                 scope.launch {
                     busy = true
                     downloaded = 0L
-                    downloadText = "解析 latest.txt…"
-                    try {
-                        val text = LanzouMeta.fetch(context) ?: error("latest.txt 解析失败")
-                        val json = JSONObject(text)
-                        val apkName = json.optString("apkName").ifBlank { "DSH-Pal-0.1.6.apk" }
-                        val size = json.optLong("sizeBytes")
-                        val sha = json.optString("sha256")
-                        downloadText = "解析 $apkName 的直链…"
-                        val resolved = LanzouResolver.resolve(context, AppLinks.LANZOU_FOLDER, AppLinks.LANZOU_PASSWORD, apkName)
-                            ?: error("APK 直链解析失败")
-                        downloadText = "下载中…"
-                        val client = OkHttpClient.Builder()
-                            .connectTimeout(15, TimeUnit.SECONDS)
-                            .readTimeout(60, TimeUnit.SECONDS)
-                            .build()
-                        val request = Request.Builder()
-                            .url(resolved.first)
-                            .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36")
-                            .apply { if (resolved.second.isNotBlank()) header("Cookie", resolved.second) }
-                            .build()
-                        client.newCall(request).execute().use { response ->
-                            if (response.code != 200) error("HTTP ${response.code}")
-                            val body = response.body ?: error("响应为空")
-                            val dir = File(context.cacheDir, "lanzou-test").apply { mkdirs() }
-                            var last = 0L
-                            val file = UpdateDownload.receive(body.byteStream(), dir, size, sha, { false }) { bytes ->
-                                val now = System.currentTimeMillis()
-                                if (now - last >= 400) {
-                                    last = now
-                                    downloaded = bytes
-                                }
-                            }
-                            downloaded = file.length()
-                            downloadText = "完成：${file.length()} 字节，SHA-256 匹配 ✓（$apkName）"
-                        }
-                    } catch (error: Exception) {
-                        downloadText = "失败：${error.message?.take(180)}"
-                    } finally {
-                        busy = false
-                    }
+                    runMirrorTest({ downloadText = it }, { downloaded = it })
+                    busy = false
                 }
             },
             enabled = !busy,
             modifier = Modifier.fillMaxWidth(),
             colors = ButtonDefaults.buttonColorsPrimary(),
-        ) { Text("② 下载并校验 APK（蓝奏云）", fontSize = 14.sp) }
+        ) { Text("② 镜像下载并校验 APK（85 MB）", fontSize = 14.sp) }
 
         if (downloadText.isNotBlank()) {
             Text(

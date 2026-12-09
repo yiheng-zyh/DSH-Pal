@@ -1,4 +1,4 @@
-import java.util.Properties
+﻿import java.util.Properties
 
 plugins {
     alias(libs.plugins.android.application)
@@ -21,8 +21,8 @@ android {
         applicationId = "com.dsh.mobile"
         minSdk = 26
         targetSdk = 36
-        versionCode = 16
-        versionName = "0.1.6"
+        versionCode = 17
+        versionName = "0.1.7"
         buildConfigField("boolean", "USB_DEVELOPMENT", usbDevelopment.toString())
         // Inspect the existing route without switching to isolated USB profiles.
         buildConfigField("boolean", "WEB_INSPECTION", (usbDevelopment ||

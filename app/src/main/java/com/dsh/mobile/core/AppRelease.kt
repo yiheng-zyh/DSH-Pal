@@ -25,6 +25,39 @@ object AppLinks {
         "https://raw.githubusercontent.com/yiheng-zyh/DSH-Pal/main/download/download.json",
         DOWNLOAD_JSON,
     )
+
+    /**
+     * Release 资产（APK）的国内镜像前缀，按**实测速度**排序。
+     *
+     * 2026-12-09 实测（同一资产、Range 8 MB）：
+     *   gh-proxy.com   206 / **1.16 MB/s** / Cloudflare 已缓存（CF-Cache-Status: HIT）
+     *   ghproxy.net    206 / 12 KB/s（不可用）
+     *   GitHub 直连    国内多数网络不可达
+     * 所以只有 gh-proxy 是真正能用的；保留 ghproxy.net 作极慢时的兜底。
+     *
+     * 校验不依赖镜像：下载后仍按元数据里的 sha256 逐字节核对，镜像被替换/截断都会失败。
+     */
+    private val APK_MIRROR_PREFIXES = listOf(
+        "https://gh-proxy.com/",
+        "https://ghproxy.net/",
+    )
+
+    /** 把一个 GitHub Release 资产地址展开成「镜像优先、原始兜底」的候选列表。 */
+    fun apkCandidates(url: String): List<String> {
+        if (!url.startsWith("https://github.com/") && !url.contains("githubusercontent.com")) return listOf(url)
+        return APK_MIRROR_PREFIXES.map { it + url } + url
+    }
+
+    /** 更新模块允许请求的镜像形式：只认「前缀 + 我们自己的 GitHub 地址」，不放开整域。 */
+    fun isMirroredAsset(raw: String): Boolean {
+        for (prefix in APK_MIRROR_PREFIXES) {
+            if (!raw.startsWith(prefix)) continue
+            val inner = raw.removePrefix(prefix)
+            if (inner.startsWith("https://github.com/yiheng-zyh/DSH-Pal/")) return true
+            if (inner.startsWith("https://github.com/deepseek-ai/")) return true
+        }
+        return false
+    }
     const val BILIBILI="https://space.bilibili.com/1834666481"
 
 /**
