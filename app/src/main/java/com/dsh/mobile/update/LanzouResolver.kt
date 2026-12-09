@@ -73,7 +73,13 @@ object LanzouResolver {
                                  * 既没有这两个元素，下载区还塞在 iframe 里 —— 于是永远等不到下载回调。
                                  * 这一页里能直接读到 wp_sign / ajaxdata，按它自己的参数 POST 一次即可。
                                  */
-                                url.contains("/fn?") -> resolveDirectFromFn(view, password, { direct -> finish(direct) })
+                                /**
+                                 * `/fn` 页：**立刻同步取链**，不等页面自己跑。
+                                 * 实测该页会很快跳回详情页（token 短时效），轮询 DOM 根本来不及；
+                                 * 而它内联脚本里的 `wp_sign`/`ajaxdata` 在加载完成那一刻就能读到。
+                                 * 取到的是 CDN 入口，交给 WebView 跟随 302，真实地址由 DownloadListener 捕获。
+                                 */
+                                url.contains("/fn?") -> resolveViaAjaxFiles(view, password) { direct -> finish(direct) }
                                 url.contains("/tp/") -> resolveDirectFromTp(view, password) { direct -> finish(direct) } // 新版中转页
                                 // 新版详情页：先找下载用的 iframe；找不到再退回旧版点击逻辑
                                 else -> openDownloadFrameOrClick(view)
@@ -225,9 +231,16 @@ object LanzouResolver {
                 else -> ""
             }
             if (direct.startsWith("http")) {
-                RunLog.info("Lanzou", "fn href=${direct.take(80)}")
-                val cookie = runCatching { CookieManager.getInstance().getCookie(direct) }.getOrNull().orEmpty()
-                done(direct to cookie)
+                RunLog.info("Lanzou", "fn href=${direct.take(80)} -> navigate in webview")
+                /**
+                 * **先把 WebView 导航到这个地址，不要直接 finish。**
+                 *
+                 * 它是 CDN 入口（`developerN.lanrar.com?…`），必须由浏览器带着反爬 cookie
+                 * （`acw_tc`）访问一次，才会 302 到真实文件；用 OkHttp 直连会被
+                 * `X-Tengine-Error: denied by http_custom` 挡回 HTML。
+                 * 真正的文件地址留给 DownloadListener 在 302 之后捕获。
+                 */
+                view.loadUrl(direct)
                 return@evaluateJavascript
             }
             // 给页面 6 次机会（它内部还有一次 ajaxfiles 请求）
@@ -275,10 +288,11 @@ object LanzouResolver {
             """.trimIndent()
         ) { raw ->
             val direct = raw?.trim()?.removeSurrounding("\"")?.replace("\\/", "/").orEmpty()
-            RunLog.info("Lanzou", "fn direct=${direct.take(90)}")
+            RunLog.info("Lanzou", "ajaxfiles direct=${direct.take(80)}")
             if (direct.startsWith("http")) {
-                val cookie = runCatching { CookieManager.getInstance().getCookie(direct) }.getOrNull().orEmpty()
-                done(direct to cookie)
+                // 同上：CDN 入口必须由 WebView 走一趟（acw cookie + 302），
+                // 真实文件地址在 DownloadListener 里拿。
+                view.loadUrl(direct)
             } else {
                 done(null)
             }
