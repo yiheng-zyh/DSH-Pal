@@ -108,7 +108,12 @@ fun UpdatesScreen(onBack:()->Unit){
                                     colors=ButtonDefaults.buttonColorsPrimary(),
                                 ){Text("GitHub 下载",fontSize=14.sp)}
                                 Button(
-                                    onClick={confirmChannel=AppUpdates.Channel.Lanzou},
+                                    // 与启动弹窗一致：蓝奏云 CDN 有反爬、文件页还要独立提取密码，
+                                    // 应用内下载必然失败 → 直接交给浏览器手动下载。
+                                    onClick={
+                                        runCatching{context.startActivity(Intent(Intent.ACTION_VIEW,Uri.parse(AppLinks.LANZOU_FOLDER)))}
+                                            .onFailure{actionMessage="无法打开浏览器，请稍后重试"}
+                                    },
                                     enabled=release.hasLanzou,
                                     modifier=Modifier.weight(1f),
                                     colors=ButtonDefaults.buttonColorsPrimary(),
