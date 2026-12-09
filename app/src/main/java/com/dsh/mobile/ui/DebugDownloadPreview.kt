@@ -22,39 +22,80 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
  */
 @Composable
 fun DebugDownloadPreviewScreen(onBack: () -> Unit) {
+    /** 一个可查看的假状态。failedAt 用来演示"只给失败的那一步打叉"。 */
+    data class Case(
+        val title: String,
+        val stage: DownloadStage,
+        val bytes: Long,
+        val message: String,
+        val failedAt: DownloadStage? = null,
+    )
+
     val cases = listOf(
-        Triple("解析下载地址（Resolving）", DownloadStage.Resolving, 0L to "正在从蓝奏云解析下载地址…"),
-        Triple("下载中 39%（Downloading）", DownloadStage.Downloading, 33_000_000L to "正在下载安装包…"),
-        Triple("校验中（Verifying）", DownloadStage.Verifying, 84_911_859L to "正在校验安装包…"),
-        Triple("已就绪（Ready）", DownloadStage.Ready, 84_911_859L to "下载完成，校验通过，可以安装"),
-        Triple("失败（Failed）", DownloadStage.Failed, 12_000_000L to "下载中断，请检查网络后重试"),
-        Triple("已取消（Idle）", DownloadStage.Idle, 0L to "下载已取消，可重新下载"),
+        Case("解析下载地址（Resolving）", DownloadStage.Resolving, 0L, "正在从蓝奏云解析下载地址…"),
+        Case("连接服务器（Connecting）", DownloadStage.Connecting, 0L, "正在连接服务器…"),
+        Case("下载中 39%（Downloading）", DownloadStage.Downloading, 33_000_000L, "正在下载安装包…"),
+        Case("校验中（Verifying）", DownloadStage.Verifying, 84_911_859L, "正在校验安装包…"),
+        Case("已就绪（Ready）", DownloadStage.Ready, 84_911_859L, "下载完成，校验通过，可以安装"),
+        Case("失败·下载断开（Failed）", DownloadStage.Failed, 12_000_000L, "下载中断，请检查网络后重试", DownloadStage.Downloading),
+        Case("失败·校验不符（Failed）", DownloadStage.Failed, 84_911_859L, "安装包校验不一致，未进入安装", DownloadStage.Verifying),
+        Case("已取消（Idle）", DownloadStage.Idle, 0L, "下载已取消，可重新下载"),
     )
     var opened by remember { mutableStateOf<Int?>(null) }
+    var showPrompt by remember { mutableStateOf(false) }
 
-    Column(Modifier.fillMaxSize().padding(20.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    Column(Modifier.fillMaxSize().padding(20.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text("下载弹窗预览（仅调试包）", fontSize = 18.sp)
-        Text("点任一项查看对应阶段；总大小按 84,911,859 字节（实测包体）计算。", fontSize = 12.sp, color = MiuixTheme.colorScheme.onBackgroundVariant)
+        Text("总大小按 84,911,859 字节（实测包体）计算。", fontSize = 12.sp, color = MiuixTheme.colorScheme.onBackgroundVariant)
+        // 更新提示弹窗的强制态：不用去改网关版本号就能核对"强制更新"这套文案。
+        Button(
+            onClick = { showPrompt = true },
+            modifier = Modifier.fillMaxWidth(),
+            colors = ButtonDefaults.buttonColorsPrimary(),
+        ) { Text("更新提示弹窗（网关强制更新）", fontSize = 14.sp) }
         cases.forEachIndexed { index, case ->
             Button(
                 onClick = { opened = index },
                 modifier = Modifier.fillMaxWidth(),
                 colors = if (index == 0) ButtonDefaults.buttonColorsPrimary() else ButtonDefaults.buttonColors(),
-            ) { Text(case.first, fontSize = 14.sp) }
+            ) { Text(case.title, fontSize = 14.sp) }
         }
         Button(onClick = onBack, modifier = Modifier.fillMaxWidth()) { Text("退出", fontSize = 14.sp) }
     }
 
+    if (showPrompt) {
+        UpdatePromptDialog(
+            show = true,
+            version = "0.1.7",
+            notes = "预览用示例文案。\n\n新增\n\n· 示例条目\n\n调整\n\n· 示例条目",
+            hasUpdate = true,
+            canGithub = true,
+            canLanzou = true,
+            message = "",
+            // known=true 且没有版本号 = 0.1.0 之前的网关 → 走"强制更新"分支。
+            gateway = com.dsh.mobile.core.GatewayUpdate.Snapshot(known = true, version = null, remoteUpgrade = false),
+            gatewayBusy = false,
+            gatewayMessage = "",
+            onGithub = { showPrompt = false },
+            onLanzou = { showPrompt = false },
+            onIssue = { showPrompt = false },
+            onDismiss = { showPrompt = false },
+            onGatewayUpgrade = { showPrompt = false },
+            onGatewaySteps = { showPrompt = false },
+        )
+    }
+
     opened?.let { index ->
-        val (_, stage, payload) = cases[index]
+        val case = cases[index]
         UpdateDownloadDialog(
             show = true,
-            stage = stage,
+            stage = case.stage,
             fromVersion = "0.1.6",
             toVersion = "0.1.7",
-            downloaded = payload.first,
+            downloaded = case.bytes,
             total = 84_911_859L,
-            message = payload.second,
+            message = case.message,
+            failedAt = case.failedAt,
             onCancel = { opened = null },
             onInstall = { opened = null },
             onRetry = { opened = null },

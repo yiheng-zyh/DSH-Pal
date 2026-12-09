@@ -27,7 +27,7 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
  * 每一栏都能给出自己的当前版本、目标版本和操作入口，不会再指错方向。
  *
  * 三种状态共用这一个界面：
- *  - 网关低于最低要求 → 标题「需要更新」，网关栏标「必须更新」，强制提示（软强制：每次启动都弹，只能当次「稍后」）；
+ *  - 网关低于最低要求 → 标题「需要更新」，网关栏标「强制更新」，强制提示（软强制：每次启动都弹，只能当次「取消」）；
  *  - 只有 App 有新版 → 保持原来的「发现新版本 X」；
  *  - 都没有新版 → 「本次更新说明」，只展示内容、不给下载入口。
  *
@@ -57,7 +57,7 @@ fun UpdatePromptDialog(
     val gatewayRequired = gateway?.belowMinimum == true
     val gatewayNewer = gateway?.newerExists == true
     val showGateway = gateway != null && (gatewayRequired || gatewayNewer)
-    // 网关"必须更新"且 App 没有新版时，不要再把 App 本版的说明塞进来 ——
+    // 网关"强制更新"且 App 没有新版时，不要再把 App 本版的说明塞进来 ——
     // 那会让用户以为两个都要装，把唯一该做的事（升级电脑端）淹没掉。
     val showApp = hasUpdate || (notes.isNotBlank() && !gatewayRequired)
 
@@ -86,11 +86,11 @@ fun UpdatePromptDialog(
                 )
                 Spacer(Modifier.height(14.dp))
 
-                Box(
-                    Modifier.weight(1f, fill = false)
-                        .heightIn(max = (screenHeight * .58f).dp)
-                        .verticalScroll(rememberScrollState())
-                ) {
+                // 滚动区用 weight(1f) 吃掉中间全部剩余空间：
+                // 早先是 weight(1f, fill=false) + heightIn(max=.58)，内容一长（真实更新日志就是长的）
+                // 底部那两个下载按钮会被挤到滚动区边缘、只露半截 —— 用户根本看不到下载入口。
+                // 现在结构是「标题固定 / 中间滚动 / 操作按钮固定」，两栏多长都不影响按钮可见。
+                Box(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
                     Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
                         val snapshot = gateway
                         // 判空就地做：`showGateway` 这种派生变量会让编译器把非空性
@@ -152,7 +152,7 @@ private fun GatewaySection(
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Text("电脑端网关", fontSize = 15.sp, fontWeight = FontWeight.Medium)
             Text(
-                if (gateway.belowMinimum) "必须更新" else "有新版本",
+                if (gateway.belowMinimum) "强制更新" else "有新版本",
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Medium,
                 color = MiuixTheme.colorScheme.primary,

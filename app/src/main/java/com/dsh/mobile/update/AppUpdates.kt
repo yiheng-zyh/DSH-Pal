@@ -17,13 +17,14 @@ import okhttp3.*
 
 /**
  * 下载阶段。独立于"有没有在下载"的布尔值：用户要看的不只是"在动"，
- * 而是"现在卡在解析地址、还是已经在传字节、还是在校验"。取消与失败也归到阶段里说清楚。
+ * 而是"现在卡在解析地址、连接服务器、还是已经在传字节、还是在校验"。
+ * 取消与失败也归到阶段里说清楚。
  */
-enum class DownloadStage { Idle, Resolving, Downloading, Verifying, Ready, Failed }
+enum class DownloadStage { Idle, Resolving, Connecting, Downloading, Verifying, Ready, Failed }
 
 data class UpdateState(val checking:Boolean=false,val checkedAt:Long=0,val message:String="尚未检查更新",val release:AppRelease?=null,
                        val announcements:List<AppAnnouncement> = emptyList(),val announcementMessage:String="",val downloading:Boolean=false,
-                       val downloaded:Long=0,val stage:DownloadStage=DownloadStage.Idle,val readyFile:File?=null,val downloadMessage:String="",val automatic:Boolean=true,val previews:Boolean=true,val popups:Boolean=true,val readRevision:Int=0,
+                       val downloaded:Long=0,val stage:DownloadStage=DownloadStage.Idle,val failedAt:DownloadStage?=null,val readyFile:File?=null,val downloadMessage:String="",val automatic:Boolean=true,val previews:Boolean=true,val popups:Boolean=true,val readRevision:Int=0,
                        /** 远程更新说明；null 表示未配置或拉取失败，调用方回退到 APK 内置文本。 */
                        val releaseNotes:String?=null)
 
@@ -156,7 +157,7 @@ class AppUpdates private constructor(context:Context) {
         if(channel==Channel.Lanzou&&!release.hasLanzou){mutable.update{it.copy(downloadMessage="本版本未提供蓝奏云下载")};return}
         if(channel==Channel.Github&&!release.downloadable){mutable.update{it.copy(downloadMessage="本版本未提供 GitHub 下载")};return}
         cancelled.set(false)
-        mutable.update{it.copy(downloading=true,downloaded=0,stage=DownloadStage.Resolving,readyFile=null,downloadMessage="正在准备下载…")}
+        mutable.update{it.copy(downloading=true,downloaded=0,stage=DownloadStage.Resolving,failedAt=null,readyFile=null,downloadMessage="正在准备下载…")}
         downloading=scope.launch{
             try{
                 val directory=File(app.cacheDir,"app-updates")
@@ -168,6 +169,7 @@ class AppUpdates private constructor(context:Context) {
                         mutable.update{it.copy(downloadMessage="正在从蓝奏云解析下载地址…")}
                         val resolved=runCatching{LanzouResolver.resolve(app,release.lanzouUrl!!,release.lanzouPassword.orEmpty(),release.apkName?:"DSH-Pal-${release.version}.apk")}.getOrNull()
                         if(resolved!=null){
+                            mutable.update{it.copy(stage=DownloadStage.Connecting,downloadMessage="正在连接服务器…")}
                             runCatching{
                                 openDirect(resolved.first,resolved.second).use{response->
                                     kotlin.check(response.code==200){"蓝奏云下载暂不可用"}
@@ -186,6 +188,7 @@ class AppUpdates private constructor(context:Context) {
                     }
                     if(!received){
                         kotlin.check(release.apkUrl!=null){"暂无可用下载源，请稍后重试或从发布页下载"}
+                        mutable.update{it.copy(stage=DownloadStage.Connecting,downloadMessage="正在连接服务器…")}
                         open(release.apkUrl,true).use{response->
                             kotlin.check(response.code==200){"下载暂不可用，请稍后重试"}
                             val body=response.body?:throw IOException("下载内容为空")
@@ -204,11 +207,14 @@ class AppUpdates private constructor(context:Context) {
                 mutable.update{it.copy(downloading=false,downloaded=release.apkSize,stage=DownloadStage.Ready,readyFile=file,downloadMessage="下载完成，校验通过，可以安装")}
             }catch(e:Exception){
                 val cancelledNow=cancelled.get()||e is CancellationException||e is java.util.concurrent.CancellationException
+                // 记下**失败发生在哪一步**：界面据此只给那一步打叉。
+                // 早先按"已下载字节>0"去猜，下载失败会把校验也标成失败，看着像校验没过。
+                val failedAt=state.value.stage
                 val message=if(cancelledNow)"下载已取消，可重新下载"else when(e){
                     is IllegalStateException,is IllegalArgumentException->e.message?.take(160)?:"安装包校验失败"
                     else->"下载中断，请检查网络后重试"
                 }
-                mutable.update{it.copy(downloading=false,stage=if(cancelledNow)DownloadStage.Idle else DownloadStage.Failed,readyFile=null,downloadMessage=message)}
+                mutable.update{it.copy(downloading=false,stage=if(cancelledNow)DownloadStage.Idle else DownloadStage.Failed,failedAt=if(cancelledNow)null else failedAt,readyFile=null,downloadMessage=message)}
             }finally{downloadCall=null}
         }
     }

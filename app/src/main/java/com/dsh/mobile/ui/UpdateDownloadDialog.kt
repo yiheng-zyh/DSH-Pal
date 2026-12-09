@@ -40,6 +40,8 @@ fun UpdateDownloadDialog(
     downloaded: Long,
     total: Long,
     message: String,
+    /** 失败发生在哪一步（null = 不是失败态）。用来只给真正失败的那一步打叉。 */
+    failedAt: DownloadStage? = null,
     onCancel: () -> Unit,
     onInstall: () -> Unit,
     onRetry: () -> Unit,
@@ -48,7 +50,10 @@ fun UpdateDownloadDialog(
     if (!show) return
     val screenHeight = LocalConfiguration.current.screenHeightDp
     val percent = if (total > 0) (downloaded * 100 / total).coerceIn(0, 100).toInt() else 0
-    val active = stage == DownloadStage.Resolving || stage == DownloadStage.Downloading || stage == DownloadStage.Verifying
+    val active = stage == DownloadStage.Resolving || stage == DownloadStage.Connecting ||
+        stage == DownloadStage.Downloading || stage == DownloadStage.Verifying
+    /** 仅失败态下有意义：解析/连接/下载/校验 中究竟哪一步断了。 */
+    val failedStep = if (stage == DownloadStage.Failed) failedAt else null
 
     Dialog(onDismissRequest = { if (!active) onDismiss() }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Card(Modifier.padding(20.dp).widthIn(max = 460.dp).fillMaxWidth(), cornerRadius = 28.dp) {
@@ -83,23 +88,33 @@ fun UpdateDownloadDialog(
                     }
                     StepLine("解析下载地址", when {
                         stage == DownloadStage.Resolving -> StepState.Active
-                        stage == DownloadStage.Idle && downloaded == 0L -> StepState.Pending
-                        stage == DownloadStage.Failed && downloaded == 0L -> StepState.Failed
+                        stage == DownloadStage.Idle -> StepState.Pending
+                        stage == DownloadStage.Failed -> if (failedStep == DownloadStage.Resolving) StepState.Failed else StepState.Done
+                        else -> StepState.Done
+                    })
+                    StepLine("连接服务器", when {
+                        stage == DownloadStage.Connecting -> StepState.Active
+                        stage == DownloadStage.Resolving || stage == DownloadStage.Idle -> StepState.Pending
+                        stage == DownloadStage.Failed -> when (failedStep) {
+                            DownloadStage.Resolving -> StepState.Pending
+                            DownloadStage.Connecting -> StepState.Failed
+                            else -> StepState.Done
+                        }
                         else -> StepState.Done
                     })
                     StepLine("下载安装包", when {
                         stage == DownloadStage.Downloading -> StepState.Active
-                        stage == DownloadStage.Resolving -> StepState.Pending
+                        stage == DownloadStage.Resolving || stage == DownloadStage.Connecting || stage == DownloadStage.Idle -> StepState.Pending
                         stage == DownloadStage.Verifying || stage == DownloadStage.Ready -> StepState.Done
-                        // 失败了要标在**真正失败的那一步**：下载没走完就只标下载，
-                        // 不能连"校验"一起打叉 —— 那会让人以为校验没通过（现象与原因对不上）。
-                        stage == DownloadStage.Failed -> if (total > 0 && downloaded >= total) StepState.Done else StepState.Failed
+                        // 只标**真正失败的那一步**：判断依据是 failedAt，不是"已下字节 > 0"。
+                        // 用字节数猜会把"下载断开"标成"校验也没过"，现象和原因对不上。
+                        stage == DownloadStage.Failed -> if (failedStep == DownloadStage.Downloading) StepState.Failed else StepState.Done
                         else -> StepState.Pending
                     })
                     StepLine("校验 SHA-256", when {
                         stage == DownloadStage.Verifying -> StepState.Active
                         stage == DownloadStage.Ready -> StepState.Done
-                        stage == DownloadStage.Failed -> if (total > 0 && downloaded >= total) StepState.Failed else StepState.Pending
+                        stage == DownloadStage.Failed -> if (failedStep == DownloadStage.Verifying) StepState.Failed else StepState.Pending
                         else -> StepState.Pending
                     })
                     StepLine("就绪，可安装", if (stage == DownloadStage.Ready) StepState.Done else StepState.Pending)

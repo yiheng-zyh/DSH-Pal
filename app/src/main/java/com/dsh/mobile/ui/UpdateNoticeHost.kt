@@ -168,6 +168,7 @@ import kotlinx.coroutines.withContext
             downloaded=state.downloaded,
             total=state.release?.apkSize ?: 0L,
             message=installError.ifBlank{state.downloadMessage},
+            failedAt=state.failedAt,
             onCancel={updates.cancelDownload()},
             onInstall={
                 if(installing)return@UpdateDownloadDialog
