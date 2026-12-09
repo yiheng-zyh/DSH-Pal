@@ -22,9 +22,14 @@ object AppLinks {
  * 为什么地址写死在 App 里：这是**自举**问题 —— "要先拿到元数据才知道元数据在哪"。
  * 所以文件夹位置必须是内置常量。这两个值不是凭据，是公开分享链接（任何人都能打开）。
  */
-const val LANZOU_FOLDER="https://wwbvv.lanzoul.com/b01i5zkceh"
-const val LANZOU_PASSWORD="i1x2"
-const val LANZOU_META="latest.json"
+    const val LANZOU_FOLDER="https://wwbvv.lanzoul.com/b01i5zkceh"
+    const val LANZOU_PASSWORD="i1x2"
+    /**
+     * 元数据文件名用 `.txt` 而**不是** `.json`：蓝奏云拒收 .json 扩展名
+     * （上传时提示「未开放此格式的文件」，2026-12-09 实测）。内容仍是 JSON，
+     * 解析按内容走、不看扩展名。
+     */
+    const val LANZOU_META="latest.txt"
     fun releaseUrl(raw:String):Boolean=runCatching {
         val u=URI(raw)
         u.scheme=="https"&&u.host=="github.com"&&u.userInfo==null&&u.port==-1&&u.rawQuery==null&&u.rawFragment==null&&

@@ -221,6 +221,8 @@ class AppUpdates private constructor(context:Context) {
     /** 蓝奏云直链下载：带解析出的 Cookie，跟随 CDN 跳转，不做 GitHub 白名单校验。 */
     private fun openDirect(url:String,cookie:String):Response {
         val builder=Request.Builder().url(url).header("User-Agent","Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36")
+        // 蓝奏云 CDN 的防盗链会看 Referer：缺失时 edge 直接回 `denied by http_custom`。
+        builder.header("Referer","https://wwbvv.lanzoul.com/")
         if(cookie.isNotBlank())builder.header("Cookie",cookie)
         val call=client.newCall(builder.build());downloadCall=call;if(cancelled.get())call.cancel()
         return call.execute()

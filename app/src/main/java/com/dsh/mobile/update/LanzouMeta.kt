@@ -50,9 +50,15 @@ object LanzouMeta {
             val request = Request.Builder()
                 .url(url)
                 .header("User-Agent", UA)
+                // 蓝奏云 CDN 有防盗链：不带 Referer 会被 edge 直接 `denied by http_custom`
+                .header("Referer", "https://wwbvv.lanzoul.com/")
                 .apply { if (cookie.isNotBlank()) header("Cookie", cookie) }
                 .build()
             http.newCall(request).execute().use { response ->
+                com.dsh.mobile.core.RunLog.info(
+                    "Lanzou",
+                    "meta http=${response.code} type=${response.header("content-type")?.take(40)} len=${response.body?.contentLength() ?: -1}",
+                )
                 if (response.code != 200) return@use null
                 val body = response.body ?: return@use null
                 if (body.contentLength() > MAX_BYTES) return@use null

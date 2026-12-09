@@ -12,6 +12,7 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import com.dsh.mobile.core.RunLog
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -37,6 +38,9 @@ object LanzouResolver {
         .connectTimeout(15, TimeUnit.SECONDS).readTimeout(20, TimeUnit.SECONDS)
         .followRedirects(true).build()
     private const val UA = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36"
+    /** 桌面 UA：只有桌面版详情页才插入"无需密码"的 `/fn` 下载 iframe。 */
+    private const val DESKTOP_UA =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
     suspend fun resolve(context: Context, folderUrl: String, password: String, apkName: String): Pair<String, String>? {
         val filePage = runCatching { findFilePage(folderUrl, password, apkName) }.getOrNull() ?: return null
@@ -59,9 +63,21 @@ object LanzouResolver {
                     })
                     wv.webViewClient = object : WebViewClient() {
                         override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
-                            !isLanzouHost(request.url.toString())
+                            !isAllowedHost(request.url.toString())
                         override fun onPageFinished(view: WebView, url: String) {
-                            if (url.contains("/tp/")) clickAndVerify(view) else clickDownload(view)
+                            RunLog.info("Lanzou", "page=${url.take(120)}")
+                            when {
+                                /**
+                                 * 新版中转页 `/fn?...`：自己发取链请求，**不依赖页面按钮**。
+                                 * 2026-12-09 实测：旧实现找 `#ddown`/`#submit`，而新版详情页
+                                 * 既没有这两个元素，下载区还塞在 iframe 里 —— 于是永远等不到下载回调。
+                                 * 这一页里能直接读到 wp_sign / ajaxdata，按它自己的参数 POST 一次即可。
+                                 */
+                                url.contains("/fn?") -> resolveDirectFromFn(view, password, { direct -> finish(direct) })
+                                url.contains("/tp/") -> resolveDirectFromTp(view, password) { direct -> finish(direct) } // 新版中转页
+                                // 新版详情页：先找下载用的 iframe；找不到再退回旧版点击逻辑
+                                else -> openDownloadFrameOrClick(view)
+                            }
                         }
                     }
                     wv.webChromeClient = object : WebChromeClient() {
@@ -115,9 +131,210 @@ object LanzouResolver {
     private fun configure(wv: WebView) {
         wv.settings.javaScriptEnabled = true
         wv.settings.domStorageEnabled = true
-        wv.settings.userAgentString = WebSettings.getDefaultUserAgent(wv.context)
+        /**
+         * 用**桌面 UA**：`/fn` 这条"无需提取密码"的下载 iframe 只在桌面版详情页里出现
+         * （2026-12-09 实测：移动 UA 只给一个按钮，点进去是我方拿不到密码的 `/tp/` 页）。
+         * 这里与 HTTP 部分刻意不同 —— 那条路径用于 filemoreajax，移动/桌面都能用。
+         */
+        wv.settings.userAgentString = DESKTOP_UA
+        // 换 UA 后必须绕开缓存：之前用默认（桌面）UA 拿到的 768 字节简化页会被缓存，
+        // 不清就会一直命中那份"没有取链脚本"的页面，看着像 UA 改了没用。
+        wv.settings.cacheMode = WebSettings.LOAD_NO_CACHE
+        runCatching { wv.clearCache(true) }
         CookieManager.getInstance().setAcceptCookie(true)
         wv.layout(0, 0, 1, 1)
+    }
+
+    /**
+     * 新版详情页：下载入口在 iframe（`.ifr2`）里，页面本身没有按钮。
+     * 先拿到 iframe 的 src 直接跳过去（同域），拿不到才退回旧版的按钮点击。
+     *
+     * iframe 是异步插入的，onPageFinished 时可能还没出现 —— 所以重试两次再放弃。
+     */
+    private fun openDownloadFrameOrClick(view: WebView, attempt: Int = 0) {
+        view.evaluateJavascript(
+            """
+            (function(){
+              var f=document.querySelector('iframe.ifr2,div.ifr iframe');
+              var src=f?f.getAttribute('src'):null;
+              return src?('FRAME:'+src):'';
+            })();
+            """.trimIndent()
+        ) { raw ->
+            val value = raw?.trim()?.removeSurrounding("\"")?.replace("\\/", "/").orEmpty()
+            RunLog.info("Lanzou", "detail attempt=$attempt probe=${value.take(80)}")
+            when {
+                value.startsWith("FRAME:") -> {
+                    val src = value.removePrefix("FRAME:")
+                    val absolute = runCatching {
+                        java.net.URL(java.net.URI(view.url).toURL(), src).toString()
+                    }.getOrNull()
+                    RunLog.info("Lanzou", "open frame ${absolute?.take(90)}")
+                    if (absolute != null) view.loadUrl(absolute) else clickDownload(view)
+                }
+                /**
+                 * **先等 iframe，别急着点按钮**。
+                 *
+                 * 2026-12-09 踩到：详情页里的 `/fn` iframe 是 JS 动态插入的，onPageFinished
+                 * 那一刻还不存在；而一旦先找到 `#submit` 就点，会被带到 `/tp/` 中转页，
+                 * 那条路要求"提取密码"，自动更新用不了。
+                 * 所以给 iframe 最多 4 次、每次 800ms 的机会，真没有才退回点击。
+                 */
+                attempt < 4 -> view.postDelayed({ openDownloadFrameOrClick(view, attempt + 1) }, 800)
+                else -> {
+                    RunLog.warn("Lanzou", "no /fn frame after retries; fallback to legacy click")
+                    clickDownload(view)
+                }
+            }
+        }
+    }
+
+    /**
+     * 从 `/fn?...` 中转页直接取直链。
+     *
+     * 参数全部来自该页自己的脚本（`wp_sign` / `ajaxdata` / `kdns` / file id），
+     * 用同步 XHR 省掉一层回调。任何一步不满足就 `done(null)`，让上层如实报失败
+     * —— 绝不猜一个地址出来。
+     */
+    /**
+     * `/fn?` 中转页：**先让页面自己跑完**（它自己会请求 `ajaxfiles.php` 并把结果写成
+     * `#tourl` 里的链接），我们只轮询读取那个链接。
+     *
+     * 为什么不再自己发 XHR：这条链路的最后一跳是 CDN（`developerN.lanrar.com`），
+     * 它对纯 HTTP 客户端有反爬（响应头 `X-Tengine-Error: denied by http_custom` +
+     * `acw_tc` cookie），必须是**浏览器环境**才算得通。让页面跑完再取它算好的地址，
+     * 拿到的就是浏览器认可的直链。
+     */
+    private fun resolveDirectFromFn(view: WebView, password: String, done: (Pair<String, String>?) -> Unit, attempt: Int = 0) {
+        view.evaluateJavascript(
+            """
+            (function(){
+              var a=document.querySelector('#tourl a[href]');
+              if(a&&a.href&&String(a.href).indexOf('javascript')<0) return 'HREF:'+a.href;
+              var t=(document.getElementById('tourl')||{}).textContent||'';
+              var m=/(https?:\/\/[^\s"']{20,})/.exec(t);
+              if(m) return 'TEXT:'+m[1];
+              return '';
+            })();
+            """.trimIndent()
+        ) { raw ->
+            val value = raw?.trim()?.removeSurrounding("\"")?.replace("\\/", "/").orEmpty()
+            val direct = when {
+                value.startsWith("HREF:") -> value.removePrefix("HREF:")
+                value.startsWith("TEXT:") -> value.removePrefix("TEXT:")
+                else -> ""
+            }
+            if (direct.startsWith("http")) {
+                RunLog.info("Lanzou", "fn href=${direct.take(80)}")
+                val cookie = runCatching { CookieManager.getInstance().getCookie(direct) }.getOrNull().orEmpty()
+                done(direct to cookie)
+                return@evaluateJavascript
+            }
+            // 给页面 6 次机会（它内部还有一次 ajaxfiles 请求）
+            if (attempt < 6) {
+                view.postDelayed({ resolveDirectFromFn(view, password, done, attempt + 1) }, 1000)
+            } else {
+                RunLog.warn("Lanzou", "fn page gave no link after retries; trying direct api")
+                resolveViaAjaxFiles(view, password, done)
+            }
+        }
+    }
+
+    /**
+     * 兜底：自己在 `/fn` 页里 POST `ajaxfiles.php` 取链。
+     * CDN 有反爬时这条通常拿不到可下载的地址，仅作诊断用。
+     */
+    private fun resolveViaAjaxFiles(view: WebView, password: String, done: (Pair<String, String>?) -> Unit) {
+        view.evaluateJavascript(
+            """
+            (function(){
+              try{
+                var html=document.documentElement.innerHTML;
+                var sign=(/wp_sign\s*=\s*'([^']+)'/.exec(html)||[])[1]||'';
+                var key=(/ajaxdata\s*=\s*'([^']+)'/.exec(html)||[])[1]||'';
+                var kd=(/var\s+kdns\s*=\s*(\d+)/.exec(html)||[])[1]||'1';
+                var fid=(/ajaxfiles\.php\?file=(\d+)/.exec(html)||[])[1]||'';
+                if(!sign||!fid) return '';
+                var x=new XMLHttpRequest();
+                x.open('POST','/ajaxfiles.php?file='+fid,false);
+                x.setRequestHeader('Content-Type','application/x-www-form-urlencoded');
+                x.send('action=downprocess&websignkey='+encodeURIComponent(key)
+                  +'&signs='+encodeURIComponent(key)
+                  +'&sign='+encodeURIComponent(sign)
+                  +'&websign=2&kd='+kd+'&ves=1');
+                if(x.status!==200) return '';
+                var j=JSON.parse(x.responseText);
+                if(String(j.zt)!=='1') return '';
+                var dom=j.dom||'';
+                var u=j.url||'';
+                if(!u) return '';
+                if(u.indexOf('http')===0) return u;
+                return String(dom).replace(/\/+$/,'')+u;
+              }catch(e){ return ''; }
+            })();
+            """.trimIndent()
+        ) { raw ->
+            val direct = raw?.trim()?.removeSurrounding("\"")?.replace("\\/", "/").orEmpty()
+            RunLog.info("Lanzou", "fn direct=${direct.take(90)}")
+            if (direct.startsWith("http")) {
+                val cookie = runCatching { CookieManager.getInstance().getCookie(direct) }.getOrNull().orEmpty()
+                done(direct to cookie)
+            } else {
+                done(null)
+            }
+        }
+    }
+
+    /**
+     * 新版 `/tp/` 中转页：直接调它的取链接口，**不点页面按钮**。
+     *
+     * 2026-12-09 摸清的结构（该页自己的 `pwd()` 函数）：
+     *   POST https://apifile2.woozooo.com/ajaxfile.php?file=<fid>
+     *   data: action=downprocess & sign=<页内 vidksek> & p=<提取密码> & kd=1
+     *   成功: {zt:'1', dom:'https://cdn…', url:'…'} → 直链 = dom + "/file/" + url
+     *
+     * 走接口而不是点按钮的原因：新版页面按钮只负责"展开密码框"，真正的取链在 AJAX 里；
+     * 靠点击 + 等待回调在真机上不可靠（按钮 id 与结构三番五次在改）。
+     *
+     * 密码不对时接口返回 `inf`（如「密码错误」），把它作为诊断理由带出去 ——
+     * 界面上就能显示"解析失败：密码错误"而不是含糊的超时。
+     */
+    private fun resolveDirectFromTp(view: WebView, password: String, done: (Pair<String, String>?) -> Unit) {
+        val quoted = password.replace("\\", "\\\\").replace("'", "\\'")
+        view.evaluateJavascript(
+            """
+            (function(pwd){
+              try{
+                var html=document.documentElement.innerHTML;
+                var sign=(/var\s+vidksek\s*=\s*'([^']+)'/.exec(html)||[])[1]||'';
+                var fid=(/ajaxfile\.php\?file=(\d+)/.exec(html)||[])[1]||'';
+                if(!sign||!fid) return 'ERR:no-sign len='+html.length+' vid='+(html.indexOf('vidksek')>=0?1:0)+' ajax='+(html.indexOf('ajaxfile')>=0?1:0)+' fid='+fid;
+                var x=new XMLHttpRequest();
+                x.open('POST','https://apifile2.woozooo.com/ajaxfile.php?file='+fid,false);
+                x.setRequestHeader('Content-Type','application/x-www-form-urlencoded');
+                x.send('action=downprocess&sign='+encodeURIComponent(sign)
+                  +'&p='+encodeURIComponent(pwd)+'&kd=1');
+                if(x.status!==200) return 'ERR:http'+x.status;
+                var j=JSON.parse(x.responseText);
+                if(String(j.zt)!=='1') return 'ERR:'+(j.inf||'取链失败');
+                var u=j.url||'';
+                if(!u) return '';
+                if(String(u).indexOf('http')===0) return u;
+                return String(j.dom||'').replace(/\/+$/,'')+'/file/'+u;
+              }catch(e){ return 'ERR:ex '+(e&&e.message?e.message:e); }
+            })('$quoted');
+            """.trimIndent()
+        ) { raw ->
+            val value = raw?.trim()?.removeSurrounding("\"")?.replace("\\/", "/").orEmpty()
+            RunLog.info("Lanzou", "tp result=${value.take(90)}")
+            if (value.startsWith("http")) {
+                val cookie = runCatching { CookieManager.getInstance().getCookie(value) }.getOrNull().orEmpty()
+                done(value to cookie)
+            } else {
+                if (value.startsWith("ERR:")) RunLog.warn("Lanzou", "tp rejected: ${value.removePrefix("ERR:")}")
+                done(null)
+            }
+        }
     }
 
     /** 文件页：把下载按钮的 href 设好并点击，进入 /tp/。 */
@@ -148,4 +365,21 @@ object LanzouResolver {
         listOf("lanzoul.com", "lanzou.com", "lanzouc.com", "lanosso.com", "dmpdmp.com",
             "ilanzou.com", "woozooo.com", "bakstotre.com").any { h == it || h.endsWith(".$it") }
     }.getOrDefault(false)
+
+    /**
+     * 是否允许 WebView 继续导航。
+     *
+     * 必须放行 CDN 域（`lanrar.com` / `lanzouc.com`）：新版下载流程最后一步是页面自己
+     * 跳到 CDN 直链，那里才有 `Content-Disposition` 让 WebView 触发 DownloadListener。
+     * 2026-12-09 之前这里只放行蓝奏主域，**CDN 跳转被当成"外部链接"拦掉**，
+     * 于是永远等不到下载回调 —— 表现为解析超时，跟密码问题混在一起很难分辨。
+     */
+    private fun isAllowedHost(url: String): Boolean {
+        if (isLanzouHost(url)) return true
+        return runCatching {
+            val h = java.net.URI(url).host ?: return false
+            listOf("lanrar.com", "lanzouc.com", "lanzoui.com", "lanzoux.com", "dmpdmp.com",
+                "bakstotre.com", "lanzoup.com", "lanzouw.com").any { h == it || h.endsWith(".$it") }
+        }.getOrDefault(false)
+    }
 }

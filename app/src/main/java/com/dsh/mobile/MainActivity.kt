@@ -95,7 +95,9 @@ class MainActivity : ComponentActivity() {
             // 下载弹窗预览：只在调试包里、且显式带 extra 时进入。
             // 需要它是因为弹窗要跑起来必须有"更高版本"的元数据，而版本号发版前冻结。
             if (BuildConfig.DEBUG && intent?.getBooleanExtra("debug_download_preview", false) == true) {
-                com.dsh.mobile.ui.DebugDownloadPreviewScreen(onBack = { finish() })
+                // 熄屏调试：带 debug_lanzou_autotest 时启动即自动跑一次蓝奏云解析，结果进 logcat。
+                val autoTest = intent?.getBooleanExtra("debug_lanzou_autotest", false) == true
+                com.dsh.mobile.ui.DebugDownloadPreviewScreen(onBack = { finish() }, autoRun = autoTest)
                 return@setContent
             }
             DshMobileApp(
