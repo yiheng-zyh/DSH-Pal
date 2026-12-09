@@ -143,8 +143,11 @@ import kotlinx.coroutines.withContext
                 installError="";showDownload=true;updates.download(lastChannel)
             },
             onLanzou={
-                updates.markSeen(promptKey);lastChannel=AppUpdates.Channel.Lanzou
-                installError="";showDownload=true;updates.download(lastChannel)
+                // 蓝奏云有 CDN 反爬（`denied by http_custom`，末跳会被弹回详情页），
+                // 应用内自动下载走不通 → 直接交给浏览器手动下载，而不是让用户等一次注定失败的进度条。
+                updates.markSeen(promptKey)
+                runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(AppLinks.LANZOU_FOLDER))) }
+                showDownload = false
             },
             onIssue={
                 updates.markSeen(promptKey)
