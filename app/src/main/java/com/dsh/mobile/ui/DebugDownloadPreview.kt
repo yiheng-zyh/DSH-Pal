@@ -67,24 +67,41 @@ fun DebugDownloadPreviewScreen(onBack: () -> Unit, autoRun: Boolean = false) {
     var downloadText by remember { mutableStateOf("") }
     var downloaded by remember { mutableStateOf(0L) }
 
-    // 熄屏调试用：`--ez debug_lanzou_autotest true` 启动即自动跑一次读取，
-    // 结果打 logcat（`adb logcat -s DshRun:Lanzou`），不需要点屏幕、不需要亮屏。
+    // 熄屏/自动化调试用：`--ez debug_lanzou_autotest true` 启动即自动拉一次镜像元数据，
+    // 结果打 logcat（`adb logcat -s DshRun:LanzouTest`），不需要点屏幕。
+    suspend fun fetchMetadata(): Pair<String?, Long> = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+        val started = System.currentTimeMillis()
+        val text = runCatching {
+            val client = OkHttpClient.Builder()
+                .connectTimeout(10, TimeUnit.SECONDS)
+                .readTimeout(20, TimeUnit.SECONDS)
+                .build()
+            val request = Request.Builder()
+                .url(AppLinks.METADATA_MIRRORS.first())
+                .header("User-Agent", "DSH-Pal/${com.dsh.mobile.BuildConfig.VERSION_NAME}")
+                .build()
+            client.newCall(request).execute().use { response ->
+                if (response.code != 200) null else response.body?.string()
+            }
+        }.getOrNull()
+        text to (System.currentTimeMillis() - started)
+    }
+
     LaunchedEffect(autoRun) {
         if (!autoRun) return@LaunchedEffect
         busy = true
-        metaText = "自动测试：解析中…"
-        val started = System.currentTimeMillis()
-        val text = LanzouMeta.fetch(context)
-        val cost = System.currentTimeMillis() - started
-        metaText = if (text == null) "自动测试失败（${cost}ms）" else "自动测试成功（${cost}ms，${text.length} 字节）"
-        com.dsh.mobile.core.RunLog.info("LanzouTest", "auto result ok=${text != null} cost=${cost}ms len=${text?.length ?: 0}")
+        metaText = "自动测试：拉镜像元数据…"
+        val (text, cost) = fetchMetadata()
+        val version = runCatching { JSONObject(text ?: "").optString("version") }.getOrNull()
+        metaText = if (text == null) "镜像元数据失败（${cost}ms）" else "成功（${cost}ms，${text.length} 字节，version=$version）"
+        com.dsh.mobile.core.RunLog.info("LanzouTest", "mirror ok=${text != null} cost=${cost}ms len=${text?.length ?: 0} version=$version")
         busy = false
     }
 
     Column(Modifier.fillMaxSize().padding(20.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text("更新链路预览（仅调试包）", fontSize = 18.sp)
         Text(
-            "① 读蓝奏云 latest.txt；② 解析 APK 直链并下载校验（只校验，不安装）。",
+            "① 读国内镜像里的元数据（自动更新的主链路）；② 解析蓝奏云 APK 直链并下载校验（诊断用，只校验不安装）。",
             fontSize = 12.sp,
             color = MiuixTheme.colorScheme.onBackgroundVariant,
         )
@@ -93,12 +110,13 @@ fun DebugDownloadPreviewScreen(onBack: () -> Unit, autoRun: Boolean = false) {
             onClick = {
                 scope.launch {
                     busy = true
-                    metaText = "解析中…"
-                    val text = LanzouMeta.fetch(context)
+                    metaText = "拉镜像元数据…"
+                    val (text, cost) = fetchMetadata()
+                    val version = runCatching { JSONObject(text ?: "").optString("version") }.getOrNull()
                     metaText = if (text == null) {
-                        "失败：latest.txt 没解析到（检查文件是否在固定文件夹里）"
+                        "失败：镜像元数据拉不到（检查 gh-proxy / jsdelivr 是否可达）"
                     } else {
-                        "成功：${text.length} 字节\n" + text.replace("\n", " ").take(180)
+                        "成功（${cost}ms，${text.length} 字节，version=$version）\n" + text.replace("\n", " ").take(140)
                     }
                     busy = false
                 }
@@ -106,7 +124,7 @@ fun DebugDownloadPreviewScreen(onBack: () -> Unit, autoRun: Boolean = false) {
             enabled = !busy,
             modifier = Modifier.fillMaxWidth(),
             colors = ButtonDefaults.buttonColorsPrimary(),
-        ) { Text("① 读取 latest.txt（蓝奏云）", fontSize = 14.sp) }
+        ) { Text("① 读取元数据（国内镜像）", fontSize = 14.sp) }
 
         if (metaText.isNotBlank()) {
             Text(metaText, fontSize = 11.sp, color = MiuixTheme.colorScheme.onBackgroundVariant)

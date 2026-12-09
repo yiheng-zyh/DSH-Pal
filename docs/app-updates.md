@@ -4,7 +4,7 @@
 
 ## 手机使用
 
-- “检查更新”按三条源依次取版本信息：**蓝奏云固定文件夹里的 `latest.json` → GitHub Releases API → GitHub Pages 的 `download.json`**。顺序如此是因为国内网络里 GitHub 系并不可靠（实测有网络把 `api.github.com` 解析到 `127.0.0.1`、`github.io` 直连超时），而蓝奏云可达；元数据拿不到，蓝奏云里那个 APK 就永远点不到。版本比较用语义版本，正确区分 alpha.9 / alpha.10。预发布 App 默认接收开发预览，可关闭。
+- “检查更新”按**国内优先**的顺序取版本信息：仓库里的 `download/download.json`（依次经 `gh-proxy` → `jsdelivr` → raw 直连 → GitHub Pages）→ GitHub Releases API。实测（2026-12-09）：`gh-proxy` 200/1.5s、`jsdelivr` 200/1.3s，而 GitHub 直连在国内时通时不通（有网络把 `api.github.com` 解析到 `127.0.0.1`、`github.io` 超时）。元数据**跟着代码一起发布**，不需要额外平台、账号或手工上传。版本比较用语义版本，正确区分 alpha.9 / alpha.10。预发布 App 默认接收开发预览，可关闭。
 - 自动检查最多每天一次，仅获取小体积版本和公告信息。不会自动下载 APK；失败不影响 DSH 工作区，不触发重新配对或页面重载。
 - 发现新版后显示说明与两个通道（GitHub / 蓝奏云）。点任一个**不跳页**，原地弹出下载弹窗：显示**五段**阶段日志（解析下载地址 → 连接服务器 → 下载安装包 → 校验 SHA-256 → 就绪可安装），以及进度条、百分比和已下/总计；解析与连接阶段没有总量因而只显示日志，不画 0% 的进度条。失败时只给**真正失败的那一步**打叉（依据记录下来的失败阶段，而不是"已下载字节>0"去猜）。可取消、失败可就地重试并看到原因；进入别的 App 页面不会取消下载。进程被系统结束后需要重试，已完整校验的缓存可复用；不宣称后台保活下载。
 - 下载与安装都按**精确字节数**核对：元数据的 `sizeBytes` 必须与包体完全一致。只有 `sizeMb`（1 位小数）时 App 只报版本、不提供蓝奏云下载入口 —— 该值换算成字节会与真实包差几十 KB，必然在最后一步失败。APK 还必须有 SHA-256，并且 GitHub 侧有唯一的正式 APK 附件。
@@ -49,8 +49,9 @@ python tools/prepare-app-release.py --apk '<发布目录>\DSH-Pal-0.1.0.apk' --a
 ```
 
 5. 在同一个 Release 上传 **未改动的 APK** 和 **SHA256SUMS.txt**，说明填入 Release 正文。`release-metadata.json` 供发布者核对，无需 App 读取。上传后应以已有较旧测试版验证发现新版、完整下载、摘要及签名检查，再验证系统安装确认；不要对用户正式数据做卸载或清除。
-6. **蓝奏云侧必须与 GitHub 同步**：`tools\make-release-bundle.ps1` 会额外产出 `latest.json`（含 `version`、`apkName`、**精确 `sizeBytes`**、`sha256`、`lanzou`），把它和 APK 一起传进**同一个**蓝奏云固定文件夹。缺这一份，国内用户只能走 GitHub，等于新版本送不到。
-7. 同步 `updates/announcements.json` 到公开仓库 main 才会启用远程公告；仅提交到本地不会让现有用户收到公告。需要继续维护原公告时保留 ID。
+6. **元数据随代码发布**：`download/download.json` 就在仓库里，由 `publish-mirror.ps1` 维护；国内客户端经 `gh-proxy` / `jsdelivr` 镜像读它，**不需要**再传到任何第三方平台。实测（2026-12-09）：gh-proxy 200/1.5s、jsdelivr 200/1.3s。
+7. 蓝奏云只承担**人工下载**入口：`tools\make-release-bundle.ps1` 产出 `latest.txt`（含精确 `sizeBytes`、`sha256`），与 APK 一起传进同一固定文件夹供人工核对。自动下载受其 CDN 反爬限制（`denied by http_custom`，末跳会被弹回详情页），暂不作为自动更新的依赖。
+8. 同步 `updates/announcements.json` 到公开仓库 main 才会启用远程公告；仅提交到本地不会让现有用户收到公告。需要继续维护原公告时保留 ID。
 
 首次发布本功能前，线上旧 App 尚不具备更新入口，仍需用户手动安装一次带本功能的版本。当前本地版高于线上版本时，“未发现比当前版本更新的已发布版本”是正常结果，不能为了演示而让用户降级或发布虚假版本。
 

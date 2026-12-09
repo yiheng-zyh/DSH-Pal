@@ -10,6 +10,21 @@ object AppLinks {
     const val RELEASE_API="https://api.github.com/repos/yiheng-zyh/DSH-Pal/releases?per_page=20"
     const val ANNOUNCEMENTS="https://raw.githubusercontent.com/yiheng-zyh/DSH-Pal/main/updates/announcements.json"
     const val DOWNLOAD_JSON="https://yiheng-zyh.github.io/DSH-Pal/download/download.json"
+
+    /**
+     * 元数据镜像：按**国内可达性**排序，读的是同一个仓库文件。
+     *
+     * 为什么需要镜像：GitHub 系在国内时通时不通（实测有网络把 `api.github.com`
+     * 解析到 `127.0.0.1`、`github.io` 超时），而"有没有新版"必须拿到版本号与精确字节数。
+     * 实测（2026-12-09）：`gh-proxy` 200 / 1.5s，`jsdelivr` 200 / 1.3s。
+     * 好处是元数据跟着代码一起发布 —— 不需要额外平台、账号或手工上传。
+     */
+    val METADATA_MIRRORS: List<String> = listOf(
+        "https://gh-proxy.com/https://raw.githubusercontent.com/yiheng-zyh/DSH-Pal/main/download/download.json",
+        "https://cdn.jsdelivr.net/gh/yiheng-zyh/DSH-Pal@main/download/download.json",
+        "https://raw.githubusercontent.com/yiheng-zyh/DSH-Pal/main/download/download.json",
+        DOWNLOAD_JSON,
+    )
     const val BILIBILI="https://space.bilibili.com/1834666481"
 
 /**

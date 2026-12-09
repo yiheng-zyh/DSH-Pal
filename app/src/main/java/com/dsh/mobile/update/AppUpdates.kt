@@ -1,4 +1,4 @@
-package com.dsh.mobile.update
+﻿package com.dsh.mobile.update
 
 import android.content.Context
 import android.webkit.CookieManager
@@ -72,9 +72,23 @@ class AppUpdates private constructor(context:Context) {
                  * 顺序换过的原因很具体：原来 ① 其实是 github.io，② 才是 API ——
                  * 两条都在 GitHub 系，蓝奏云里那 80 MB 的包就永远没人点得到。
                  */
-                var mirror:AppRelease?=runCatching{
-                    LanzouMeta.fetch(app)?.let{AppRelease.fromDownloadJson(it,BuildConfig.VERSION_NAME)}
-                }.getOrNull()
+                /**
+                 * 元数据源（2026-12-09 重新排序）：**国内镜像优先**。
+                 *
+                 * 顺序的来历：GitHub 直连在国内不可靠（实测有网络把 `api.github.com`
+                 * 解析到 `127.0.0.1`、`github.io` 直连超时），而蓝奏云对自动请求有反爬
+                 * （CDN 回 `denied by http_custom`，最后一步会被弹回详情页）——
+                 * 两条都不适合当元数据源。实测可用的是两个 raw 镜像：
+                 *   gh-proxy     200 / 1.5s
+                 *   jsdelivr    200 / 1.3s
+                 * 它们读的是同一个仓库文件，也就意味着**元数据跟着代码一起发布**，
+                 * 不需要额外的平台、账号或手工上传。
+                 */
+                var mirror:AppRelease?=null
+                for (url in AppLinks.METADATA_MIRRORS) {
+                    mirror = runCatching { AppRelease.fromDownloadJson(text(url, 256*1024), BuildConfig.VERSION_NAME) }.getOrNull()
+                    if (mirror != null) { RunLog.info("Update","metadata via ${URI(url).host}"); break }
+                }
                 try{
                     val body=text(AppLinks.RELEASE_API,1024*1024)
                     release=AppRelease.latest(body,BuildConfig.VERSION_NAME,state.value.previews)
@@ -87,9 +101,7 @@ class AppUpdates private constructor(context:Context) {
                 }catch(e:Exception){
                     releaseMessage=if(e is RateLimited)"检查过于频繁，请稍后重试或打开发布页"else "暂时无法检查更新，请检查网络后重试"
                 }
-                if(mirror==null){
-                    mirror=runCatching{AppRelease.fromDownloadJson(text(AppLinks.DOWNLOAD_JSON,256*1024),BuildConfig.VERSION_NAME)}.getOrNull()
-                }
+
                 // 国内源（蓝奏云/下载页）与 GitHub 任一可用即提示新版本；同版本时把蓝奏云入口并入，
                 // 让用户不必先翻到 GitHub 才知道包在哪。**同版本不算"发现新版本"**——否则每次检查
                 // 都会在"已是最新"时误报一条更新。
@@ -245,6 +257,9 @@ class AppUpdates private constructor(context:Context) {
          */
         internal fun allows(raw:String):Boolean=runCatching{
             val u=URI(raw);u.scheme=="https"&&u.userInfo==null&&u.port==-1&&u.rawFragment==null&&(
+                // 元数据镜像按**完整 URL**逐条放行，而不是放行整个域名 —— 这三条是只读资源，
+                // 没必要把 gh-proxy/jsdelivr 的任意路径都开给更新模块。
+                raw in AppLinks.METADATA_MIRRORS||
                 raw==AppLinks.RELEASE_API||raw==AppLinks.ANNOUNCEMENTS||raw==AppLinks.DOWNLOAD_JSON||AppLinks.releaseUrl(raw)||
                     u.host in setOf("release-assets.githubusercontent.com","objects.githubusercontent.com","github-releases.githubusercontent.com")
             )
